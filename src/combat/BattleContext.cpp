@@ -668,7 +668,7 @@ void BattleContext::updateRelicsOnExitImpl(GameContext &g) const {
 }
 
 void cardOnExit(const CardInstance &c, Deck &deck) {
-    const auto isDeckCard = c.uniqueId < deck.size();
+    const auto isDeckCard = c.uniqueId >= 0 && c.uniqueId < deck.size();
     if (!isDeckCard) {
         return;
     }
@@ -3223,8 +3223,8 @@ void BattleContext::drinkPotion(int idx, int target) {
 
         case Potion::ENTROPIC_BREW: {
             for (int i = 0; i < potionCapacity; ++i) {
-                Potion randomPotion = returnRandomPotion(potionRng, player.cc, true);
-                obtainPotion(randomPotion);
+                const Potion rolled = returnRandomPotion(potionRng, player.cc, true);
+                addToBot(Actions::ObtainPotionAction(rolled));
             }
             break;
         }
@@ -3545,75 +3545,37 @@ void BattleContext::triggerOnOtherCardPlayed(const CardInstance &usedCard) {
     }
 }
 
-int BattleContext::calculateCardDamage(const CardInstance &card, int targetIdx, int baseDamage) const {
-
+float BattleContext::calculateCardDamageToPlayer(const CardInstance &card, int baseDamage) const {
     auto damage = static_cast<float>(baseDamage);
 
     // ****** Player Relics AtDamageModify ******
-
-    if (player.hasRelic<R::STRIKE_DUMMY>() && card.isStrikeCard()) {
-        damage += 3;
-    }
-
-    if (player.hasRelic<R::WRIST_BLADE>() && card.costForTurn == 0) {
-        damage += 4;
-    }
-
+    if (player.hasRelic<R::STRIKE_DUMMY>() && card.isStrikeCard()) damage += 3;
+    if (player.hasRelic<R::WRIST_BLADE>() && card.costForTurn == 0) damage += 4;
 
     // ****** Player Powers AtDamageGive ******
-
     damage += static_cast<float>(player.getStatus<PS::STRENGTH>());
+    if (player.hasStatus<PS::VIGOR>()) damage += static_cast<float>(player.getStatus<PS::VIGOR>());
+    if (player.hasStatus<PS::DOUBLE_DAMAGE>()) damage *= 2;
+    if (player.hasStatus<PS::PEN_NIB>()) damage *= 2;
+    if (player.hasStatus<PS::WEAK>()) damage *= .75f;
 
-    if (player.hasStatus<PS::VIGOR>()) {
-        damage += static_cast<float>(player.getStatus<PS::VIGOR>());
-    }
+    if (player.stance == Stance::WRATH) damage *= 2;
+    else if (player.stance == Stance::DIVINITY) damage *= 3;
+    return std::max(0.0f, damage);
+}
 
-    if (player.hasStatus<PS::DOUBLE_DAMAGE>()) {
-        damage *= 2;
-    }
-
-    if (player.hasStatus<PS::PEN_NIB>()) {
-        damage *= 2;
-    }
-
-    if (player.hasStatus<PS::WEAK>()) {
-        damage *= .75f;
-    }
-
-    // ****** Stance AtDamageGive ******
-
-    if (player.stance == Stance::WRATH) {
-        damage *= 2;
-    } else if (player.stance == Stance::DIVINITY) {
-        damage *= 3;
-    }
-
-    // ****** Enemy Powers AtDamageReceive ******
+int BattleContext::calculateCardDamage(const CardInstance &card, int targetIdx, int baseDamage) const {
+    auto damage = calculateCardDamageToPlayer(card, baseDamage);
     const Monster &monster = monsters.arr[targetIdx];
 
     if (monster.hasStatus<MS::SLOW>()) {
         damage *= 1 + static_cast<float>(monster.getStatus<MS::SLOW>()) * 0.1f;
     }
-
     if (monster.hasStatus<MS::VULNERABLE>()) {
-        if (player.hasRelic<R::PAPER_PHROG>()) {
-            damage *= 1.75f;
-        } else {
-            damage *= 1.5f;
-        }
+        damage *= player.hasRelic<R::PAPER_PHROG>() ? 1.75f : 1.5f;
     }
-
-
-    // ****** Player Powers AtDamageGiveFinal ****** (none ?)
-    // ****** Monster Powers AtDamageReceiveFinal ******
-
-    if (monster.hasStatus<MS::FLIGHT>()) {
-        damage *= .5;
-    }
-
-    if (monster.hasStatus<MS::INTANGIBLE>()) {
-        damage = std::min(damage, 1.0f);
-    }
+    if (monster.hasStatus<MS::FLIGHT>()) damage *= .5f;
+    if (monster.hasStatus<MS::INTANGIBLE>()) damage = std::min(damage, 1.0f);
 
     return std::max(0, static_cast<int>(damage));
 }

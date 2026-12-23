@@ -16,7 +16,7 @@
 
 namespace sts {
     inline int gdxRound(float value) {
-        return static_cast<int>(value + 16384.5f) - 16384;
+        return static_cast<int>(value + 16384.5) - 16384;
     }
 }
 

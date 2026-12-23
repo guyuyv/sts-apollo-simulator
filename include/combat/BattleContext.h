@@ -204,6 +204,7 @@ namespace sts {
         template <MonsterStatus s>
         void debuffEnemy(int idx, int amount, bool isSourceMonster=true);
 
+        [[nodiscard]] float calculateCardDamageToPlayer(const CardInstance &card, int baseDamage) const;
         [[nodiscard]] int calculateCardDamage(const CardInstance &card, int targetIdx, int baseDamage) const;
         [[nodiscard]] int calculateCardBlock(int baseBlock) const;
 

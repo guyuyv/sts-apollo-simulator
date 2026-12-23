@@ -64,18 +64,10 @@ fixed_list<int, 10> search::Action::getSelectedIdxs() const {
 }
 
 bool isValidPotionAction(const BattleContext &bc, const search::Action &a) {
-    if (bc.inputState != InputState::PLAYER_NORMAL) {
-        return false;
-    }
-
-    if (a.getSourceIdx() < 0 || a.getSourceIdx() > 5) {
-        return false;
-    }
-
+    if (a.getSourceIdx() < 0 || a.getSourceIdx() >= bc.potionCapacity) return false;
     const auto p = bc.potions[a.getSourceIdx()];
-    if (p == Potion::INVALID || p == Potion::EMPTY_POTION_SLOT) {
-        return false;
-    }
+    if (bc.inputState != InputState::PLAYER_NORMAL && bc.inputState != InputState::CARD_SELECT) return false;
+    if (p == Potion::INVALID || p == Potion::EMPTY_POTION_SLOT) return false;
 
     if (a.getTargetIdx() > 5) {
         // discard action
@@ -83,11 +75,11 @@ bool isValidPotionAction(const BattleContext &bc, const search::Action &a) {
 
     } else {
 
-        if (p == sts::Potion::FAIRY_POTION) {
+        if (bc.turnHasEnded || p == sts::Potion::FAIRY_POTION) {
             return false;
         }
 
-        if (p == sts::Potion::SMOKE_BOMB && (isBossEncounter(bc.encounter) || bc.encounter == MonsterEncounter::SHIELD_AND_SPEAR)) {
+        if (p == sts::Potion::SMOKE_BOMB && (isBossEncounter(bc.encounter) || bc.player.hasStatus<PS::SURROUNDED>())) {
             return false;
         }
 
@@ -95,10 +87,7 @@ bool isValidPotionAction(const BattleContext &bc, const search::Action &a) {
             return true;
         }
 
-        if (a.getTargetIdx() < 0) {
-            return false;
-        }
-
+        if (a.getTargetIdx() < 0 || a.getTargetIdx() >= bc.monsters.monsterCount) return false;
         return bc.monsters.arr[a.getTargetIdx()].isTargetable();
     }
 
@@ -536,6 +525,8 @@ void search::Action::execute(BattleContext &bc) const {
 
     switch (getActionType()) {
         case ActionType::CARD: {
+            // shortcut: model Soul.discard -> clearPowers at the next play, revisit if animation timing affects redraws.
+            for (auto &card : bc.cards.discardPile) card.costForTurn = card.cost;
             if (bc.cards.hand[getSourceIdx()].requiresTarget() && bc.player.hasStatus<PS::SURROUNDED>()) {
                 bc.player.lastTargetedMonster = static_cast<std::int8_t>(getTargetIdx());
             }
@@ -553,6 +544,7 @@ void search::Action::execute(BattleContext &bc) const {
                 }
                 bc.drinkPotion(getSourceIdx(), getTargetIdx());
             }
+            if (bc.inputState == InputState::CARD_SELECT) return; // queued effects wait for the current selection
             break;
         }
 
