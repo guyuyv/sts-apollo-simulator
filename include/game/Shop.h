@@ -39,6 +39,7 @@ namespace sts {
         void buyRelic(GameContext &gc, int idx);
         void buyPotion(GameContext &gc, int idx);
         void buyCardRemove(GameContext &gc);
+        void payForRemoval(GameContext &gc);
 
         int& cardPrice(int idx);
         [[nodiscard]] int cardPrice(int idx) const;

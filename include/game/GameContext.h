@@ -66,6 +66,9 @@ namespace sts {
         REST_ROOM,
         SHOP_ROOM,
         BATTLE,
+        BOSS_INTERMISSION,
+        CALLING_BELL_CONFIRM,
+        VICTORY_ROOM,
     };
 
     struct SelectScreenCard {
@@ -84,6 +87,8 @@ namespace sts {
         RngReference transformRng = CARD_RNG;
         CardSelectScreenType selectScreenType = CardSelectScreenType::INVALID;
         int toSelectCount = 0;
+        int previewCardIdx = -1;
+        ScreenState gridReturn = ScreenState::INVALID; // origin of a grid that can be exited without committing
         fixed_list<SelectScreenCard, Deck::MAX_SIZE> toSelectCards;
         fixed_list<SelectScreenCard,3> haveSelectedCards;
 
@@ -156,6 +161,8 @@ namespace sts {
         static constexpr bool disableColosseum = false;
         static constexpr bool disableMatchAndKeep = false;
         bool skipBattles = false;
+        bool victoryDecisions = false; // v10 retains potion actions until Act 4 begins
+        bool interactiveDecisions = false; // expose original UI decisions instead of the compact legacy transitions
 
         // ********* hidden from player *********
         std::uint64_t seed;
@@ -280,6 +287,7 @@ namespace sts {
 
         // room setup
         void transitionToAct(int act);
+        void resetRoomRng();
         void transitionToMapNode(int mapNodeX);
         void setupEvent();
         void setupTreasureRoom();
@@ -346,18 +354,45 @@ namespace sts {
 
         void openTreasureRoomChest();
         void selectScreenTransform();
+        void resolveCallingBell();
         void openCombatRewardScreen(Rewards reward, bool drawsTip=true);
         void openCardSelectScreen(CardSelectScreenType type, int selectCount, bool initSelectCards=true);
 
         // interface methods
         void chooseNeowOption(const Neow::Option &gc);
         void chooseBossRelic(int idx);
+        [[nodiscard]] int clericPrice(int option) const {
+            if (option == 0) return 35;
+            return option == 1 ? (ascension >= 15 ? 75 : 50) : 0;
+        }
+        [[nodiscard]] int goldenShrineGold(int option) const {
+            if (option == 0) return ascension >= 15 ? 50 : 100;
+            return option == 1 ? 275 : 0;
+        }
+        struct EventValues {
+            int price = 0, param0 = 0, param1 = 0, loseHp = 0;
+        };
+        [[nodiscard]] EventValues eventValues(int idx) const;
         void chooseEventOption(int idx);
         void chooseSelectCardScreenOption(int idx);
         void chooseCampfireOption(int idx);
         void chooseMatchAndKeepCards(int idx1, int idx2);
         void chooseTreasureRoomOption(bool openChest);
 
+        [[nodiscard]] bool blocksPotions() const { return curRoom == Room::EVENT && curEvent == Event::WE_MEET_AGAIN; }
+        [[nodiscard]] bool hasCardPreview() const {
+            if (screenState != ScreenState::CARD_SELECT) return false;
+            if (info.gridReturn != ScreenState::INVALID) return true;
+            if (info.toSelectCount != 1) return false;
+            const auto type = info.selectScreenType;
+            if (floorNum == 0 && curEvent == Event::NEOW)
+                return type == CardSelectScreenType::TRANSFORM || type == CardSelectScreenType::UPGRADE ||
+                       (interactiveDecisions && type == CardSelectScreenType::REMOVE);
+            return interactiveDecisions && ((curEvent == Event::UPGRADE_SHRINE && type == CardSelectScreenType::UPGRADE) ||
+                                            (curEvent == Event::WING_STATUE && type == CardSelectScreenType::REMOVE) ||
+                                            (curEvent == Event::TRANSMORGRIFIER && type == CardSelectScreenType::TRANSFORM) ||
+                                            (curEvent == Event::BONFIRE_SPIRITS && type == CardSelectScreenType::BONFIRE_SPIRITS));
+        }
         void regainControl();
     };
 

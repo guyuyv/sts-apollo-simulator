@@ -43,6 +43,9 @@ void Shop::setupCards(GameContext &gc) {
 
     cards[5] = getColorlessCardFromPool(gc.cardRng, CardRarity::UNCOMMON);
     cards[6] = getColorlessCardFromPool(gc.cardRng, CardRarity::RARE);
+    for (Card &card : cards) {
+        card = gc.previewObtainCard(card);
+    }
 
     for (int i = 0; i < 5; ++i) {
 
@@ -161,9 +164,11 @@ void Shop::buyRelic(GameContext &gc, int idx) {
         relicPrice(idx) = -1;
     }
 
-    if (isEggRelic(relics[idx])) {
-        for (auto &c : cards) {
-            c = gc.previewObtainCard(c);
+    if (isEggRelic(r)) {
+        for (Card &card : cards) {
+            if (!card.isUpgraded()) {
+                card = gc.previewObtainCard(card);
+            }
         }
     }
 }
@@ -182,10 +187,19 @@ void Shop::buyPotion(GameContext &gc, int idx) {
     }
 }
 
-void Shop::buyCardRemove(GameContext &gc) {
+void Shop::payForRemoval(GameContext &gc) {
     gc.loseGold(removeCost, true);
     removeCost = -1;
     ++gc.shopRemoveCount;
+}
+
+void Shop::buyCardRemove(GameContext &gc) {
+    if (gc.interactiveDecisions) {
+        gc.openCardSelectScreen(CardSelectScreenType::REMOVE, 1);
+        gc.info.gridReturn = ScreenState::SHOP_ROOM;
+        return;
+    }
+    payForRemoval(gc);
 
     gc.regainControlAction = [=](GameContext &g) {
         g.screenState = ScreenState::SHOP_ROOM;

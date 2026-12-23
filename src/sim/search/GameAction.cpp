@@ -245,7 +245,7 @@ bool isValidShopAction(const GameContext &gc, const search::GameAction a) {
 }
 
 bool isValidPotionAction(const GameContext &gc, const search::GameAction a) {
-    if (gc.curEvent == Event::WE_MEET_AGAIN && gc.screenState == ScreenState::EVENT_SCREEN) {
+    if (gc.blocksPotions()) {
         return false;
     }
     if (a.getIdx1() < 0 || a.getIdx1() >= gc.potionCapacity) {
@@ -577,7 +577,7 @@ std::vector<search::GameAction> getAllRewardActions(const sts::GameContext &gc) 
 
     const auto &r = gc.info.rewardsContainer;
     for (int i = 0; i < r.goldRewardCount; ++i) {
-        actions.emplace_back(search::GameAction::RewardsActionType::GOLD);
+        actions.emplace_back(search::GameAction::RewardsActionType::GOLD, i);
     }
 
     for (int i = 0; i < r.cardRewardCount; ++i) {
@@ -708,8 +708,12 @@ int search::GameAction::getValidEventSelectBits(const GameContext &gc) {
             }
             return 0b11;
 
-        case Event::ANCIENT_WRITING:
         case Event::DUPLICATOR:
+            return gc.interactiveDecisions && gc.info.phase == 1 ? 0x2 : 0x3;
+        case Event::THE_LIBRARY:
+            return gc.interactiveDecisions && gc.info.phase == 1 ? 0x4 : 0x3;
+
+        case Event::ANCIENT_WRITING:
         case Event::OLD_BEGGAR:
         case Event::THE_DIVINE_FOUNTAIN:
         case Event::GHOSTS:
@@ -722,7 +726,6 @@ int search::GameAction::getValidEventSelectBits(const GameContext &gc) {
         case Event::SCRAP_OOZE:
         case Event::SECRET_PORTAL:
         case Event::THE_JOUST:
-        case Event::THE_LIBRARY:
         case Event::THE_MAUSOLEUM:
         case Event::WORLD_OF_GOOP:
             return 0x3;
@@ -863,8 +866,10 @@ int search::GameAction::getValidEventSelectBits(const GameContext &gc) {
                 return 0b1011;
             }
 
-        case Event::PURIFIER:
         case Event::TRANSMORGRIFIER:
+            if (gc.interactiveDecisions && gc.info.phase == 1) return 0x2; // Leave after transforming
+            [[fallthrough]];
+        case Event::PURIFIER:
             if (gc.deck.getTransformableCount() > 0) {
                 return 0x3;
             } else {
@@ -872,7 +877,7 @@ int search::GameAction::getValidEventSelectBits(const GameContext &gc) {
             }
 
         case Event::THE_CLERIC:
-            if (gc.gold >= (gc.ascension >= 15 ? 75 : 50)) {
+            if (gc.gold >= gc.clericPrice(1)) {
                 return 0x7;
             } else {
                 return 0b101;
@@ -928,7 +933,8 @@ int search::GameAction::getValidEventSelectBits(const GameContext &gc) {
             }
         }
 
-        case Event::BONFIRE_SPIRITS: // we skip the select phase of this event
+        case Event::BONFIRE_SPIRITS:
+            return gc.interactiveDecisions ? (1 << gc.info.phase) : 0; // Continue / Offer / Leave
         case Event::INVALID:
         case Event::MONSTER:
         case Event::REST:
