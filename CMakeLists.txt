@@ -29,6 +29,10 @@ target_link_libraries(sts_bench PRIVATE sts_core)
 add_executable(sts_env_check apps/env_check.cpp)
 target_link_libraries(sts_env_check PRIVATE sts_core)
 
+# Construct boundary states in tests, without adding state injection to the replay protocol.
+add_executable(sts_capacity_check tests/native_capacity.cpp)
+target_link_libraries(sts_capacity_check PRIVATE sts_core)
+
 # Upstream's console app, tree search tests and Python module.
 option(STS_UPSTREAM_APPS "build upstream main and test apps" OFF)
 if(STS_UPSTREAM_APPS)
