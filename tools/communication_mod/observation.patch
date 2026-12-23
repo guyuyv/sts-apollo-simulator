@@ -1,0 +1,97 @@
+--- GameStateConverter.java
++++ GameStateConverter.java
+@@ -32,5 +32,6 @@
+ import com.megacrit.cardcrawl.ui.buttons.LargeDialogOptionButton;
+ import com.megacrit.cardcrawl.ui.panels.EnergyPanel;
++import communicationmod.patches.GremlinMatchGamePatch;
+ import communicationmod.patches.UpdateBodyTextPatch;
+ 
+ import java.lang.reflect.Field;
+@@ -112,6 +113,23 @@
+         state.put("seed", Settings.seed);
+         state.put("class", AbstractDungeon.player.chosenClass.name());
+         state.put("ascension_level", AbstractDungeon.ascensionLevel);
++        state.put("observation_extension", 5);
++        HashMap<String, Object> keys = new HashMap<>();
++        keys.put("ruby", Settings.hasRubyKey);
++        keys.put("emerald", Settings.hasEmeraldKey);
++        keys.put("sapphire", Settings.hasSapphireKey);
++        state.put("keys", keys);
++        HashMap<String, Object> emeraldNode = new HashMap<>();
++        if (Settings.isFinalActAvailable && !Settings.hasEmeraldKey) {
++            for (ArrayList<MapRoomNode> layer : AbstractDungeon.map) {
++                for (MapRoomNode node : layer) {
++                    if (node.hasEmeraldKey) {
++                        emeraldNode = convertCoordinatesToJson(node.x, node.y);
++                    }
++                }
++            }
++        }
++        state.put("emerald_node", emeraldNode);
+ 
+         ArrayList<Object> relics = new ArrayList<>();
+         for(AbstractRelic relic : AbstractDungeon.player.relics) {
+@@ -206,4 +224,16 @@
+             state.put("body_text", removeTextFormatting(UpdateBodyTextPatch.bodyText));
+         } else {
++            if (event instanceof com.megacrit.cardcrawl.events.shrines.GremlinMatchGame) {
++                ArrayList<Object> faceUp = new ArrayList<>();
++                for (AbstractCard card : GremlinMatchGamePatch.cards.group) {
++                    if (!card.isFlipped && GremlinMatchGamePatch.revealedCards.contains(card.uuid)) {
++                        HashMap<String, Object> visible = new HashMap<>();
++                        visible.put("position", GremlinMatchGamePatch.cardPositions.get(card.uuid));
++                        visible.put("id", card.cardID);
++                        faceUp.add(visible);
++                    }
++                }
++                state.put("match_face_up", faceUp);
++            }
+             for (String misc_option : ChoiceScreenUtils.getEventScreenChoices()) {
+                 HashMap<String, Object> json_button = new HashMap<>();
+@@ -425,6 +455,11 @@
+         ArrayList<AbstractCard> selectedCards = AbstractDungeon.handCardSelectScreen.selectedCards.group;
++        ArrayList<Object> clicks = new ArrayList<>();
+         for(AbstractCard card : selectedCards) {
+             selectedJson.add(convertCardToJson(card));
++            // CommandExecutor.click takes unscaled coordinates from the top left.
++            clicks.add(new int[]{Math.round(card.hb.cX / Settings.scale),
++                                 Math.round((Settings.HEIGHT - card.hb.cY) / Settings.scale)});
+         }
++        state.put("selected_clicks", clicks);
+         state.put("selected", selectedJson);
+         state.put("max_cards", AbstractDungeon.handCardSelectScreen.numCardsToSelect);
+@@ -631,6 +666,11 @@
+             jsonCard.put("is_playable", card.canUse(AbstractDungeon.player, null));
+         }
+         jsonCard.put("cost", card.costForTurn);
++        jsonCard.put("retain", card.retain || card.selfRetain);
++        jsonCard.put("base_damage", card.baseDamage);
++        jsonCard.put("damage", card.damage);
++        jsonCard.put("base_block", card.baseBlock);
++        jsonCard.put("block", card.block);
+         jsonCard.put("upgrades", card.timesUpgraded);
+         jsonCard.put("id", card.cardID);
+         jsonCard.put("type", card.type.name());
+@@ -724,6 +764,14 @@
+         jsonPlayer.put("powers", convertCreaturePowersToJson(player));
+         jsonPlayer.put("energy", EnergyPanel.totalCount);
+         jsonPlayer.put("block", player.currentBlock);
++        jsonPlayer.put("stance", player.stance.ID);
++        int lightning = 0, frost = 0;
++        for (AbstractOrb orb : AbstractDungeon.actionManager.orbsChanneledThisCombat) {
++            if (orb instanceof com.megacrit.cardcrawl.orbs.Lightning) ++lightning;
++            if (orb instanceof com.megacrit.cardcrawl.orbs.Frost) ++frost;
++        }
++        jsonPlayer.put("lightning", lightning);
++        jsonPlayer.put("frost", frost);
+         ArrayList<Object> orbs = new ArrayList<>();
+         for(AbstractOrb orb : player.orbs) {
+             orbs.add(convertOrbToJson(orb));
+@@ -858,6 +906,7 @@
+         jsonPotion.put("can_use", canUse);
+         jsonPotion.put("can_discard", canDiscard);
+         jsonPotion.put("requires_target", potion.isThrown);
++        jsonPotion.put("potency", ReflectionHacks.getPrivate(potion, AbstractPotion.class, "potency"));
+         return jsonPotion;
+     }
+ 
