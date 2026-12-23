@@ -3,3 +3,11 @@
 /.idea/
 /build/
 __pycache__/
+/.venv/
+/tests/fixtures/
+*.jar
+*.jsonl
+*.jsonl.gz
+*.pt
+*.pth
+.env

@@ -2,7 +2,7 @@
 #   cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DSTS_PYTHON=ON -DPYTHON_EXECUTABLE=<python>
 #   cmake --build build --config Release
 cmake_minimum_required(VERSION 3.19)
-project(sts_lightspeed VERSION 0.2 LANGUAGES CXX)
+project(sts_apollo_simulator VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -41,6 +41,7 @@ endif()
 # Python module sts_env (bindings/sts_env.cpp): -DSTS_PYTHON=ON -DPYTHON_EXECUTABLE=<python>
 option(STS_PYTHON "build the sts_env Python module" OFF)
 if(STS_PYTHON)
+  set_target_properties(sts_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
   set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
   add_subdirectory(pybind11)
   pybind11_add_module(sts_env bindings/sts_env.cpp)
