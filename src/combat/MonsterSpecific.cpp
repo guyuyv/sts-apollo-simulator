@@ -157,7 +157,8 @@ void Monster::preBattleAction(BattleContext &bc) {
             buff<MS::ANGRY>(asc17 ? 2 : 1);
             break;
 
-        case MonsterId::EXPLODER:       // game adds explosive power
+        case MonsterId::EXPLODER:
+            miscInfo = 3; // displayed Explosive countdown
             break;
 
         case MonsterId::GIANT_HEAD:     // game adds slow power
@@ -1411,6 +1412,7 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
             break;
 
         case MMID::EXPLODER_SLAM: // 1
+            --miscInfo;
             attackPlayerHelper(bc, asc2 ? 11 : 9);
             if (lastTwoMoves(MMID::EXPLODER_SLAM)) {
                 setMove(MMID::EXPLODER_EXPLODE);
@@ -1685,19 +1687,19 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
 
         case MMID::DONU_BEAM:
             attackPlayerHelper(bc, asc4 ? 12 : 10, 2);
-            setMove(MonsterMoveId::DONU_CIRCLE_OF_POWER);
+            bc.addToBot(Actions::RollMove(idx));
             break;
 
         case MMID::DONU_CIRCLE_OF_POWER:
             bc.monsters.arr[0].buff<MS::STRENGTH>(3); // shouldn't matter if deca is dead
             buff<MS::STRENGTH>(3);
-            setMove(MonsterMoveId::DONU_BEAM);
+            bc.addToBot(Actions::RollMove(idx));
             break;
 
         case MMID::DECA_BEAM:
             attackPlayerHelper(bc, asc4 ? 12 : 10, 2);
             bc.addToBot( Actions::MakeTempCardInDiscard(CardId::DAZED, 2) );
-            setMove(MonsterMoveId::DECA_SQUARE_OF_PROTECTION);
+            bc.addToBot(Actions::RollMove(idx));
             break;
 
         case MMID::DECA_SQUARE_OF_PROTECTION: {
@@ -1709,7 +1711,7 @@ void Monster::takeTurn(BattleContext &bc) {     // todo, maybe for monsters that
                 deca.buff<MS::PLATED_ARMOR>(3);
                 donu.buff<MS::PLATED_ARMOR>(3);
             }
-            setMove(MonsterMoveId::DECA_BEAM);
+            bc.addToBot(Actions::RollMove(idx));
             break;
         }
 
@@ -3240,13 +3242,11 @@ MMID Monster::getMoveForRoll(BattleContext &bc, int &monsterData, const int roll
             return MonsterMoveId::TIME_EATER_RIPPLE;
         }
 
-        case MonsterId::DECA: {
-            return MonsterMoveId::DECA_BEAM;
-        }
+        case MonsterId::DECA:
+            return moveHistory[0] == MMID::DECA_BEAM ? MMID::DECA_SQUARE_OF_PROTECTION : MMID::DECA_BEAM;
 
-        case MonsterId::DONU: {
-            return MonsterMoveId::DONU_CIRCLE_OF_POWER;
-        }
+        case MonsterId::DONU:
+            return moveHistory[0] == MMID::DONU_CIRCLE_OF_POWER ? MMID::DONU_BEAM : MMID::DONU_CIRCLE_OF_POWER;
 
         case MonsterId::AWAKENED_ONE: {
             // 1 slash
@@ -3422,12 +3422,12 @@ void Monster::spawnBronzeOrbs(BattleContext &bc) {
     auto &orb2 = bc.monsters.arr[2];
 
     // fresh monsters: the empty slots got Philosopher's Stone Strength at battle start
+    bc.monsters.gameListSpawn(0, -300);
+    bc.monsters.gameListSpawn(2, 200);
     orb1 = Monster();
     orb2 = Monster();
     orb1.construct(bc, MonsterId::BRONZE_ORB, 0);
     orb2.construct(bc, MonsterId::BRONZE_ORB, 2);
-    bc.monsters.gameListSpawn(0, -300);
-    bc.monsters.gameListSpawn(2, 200);
 
     orb1.buff<MS::MINION>();
     orb2.buff<MS::MINION>();
@@ -3594,9 +3594,9 @@ void Monster::reptomancerSummon(BattleContext &bc, int daggerCount) {
     for (int i = 0; i < daggerCount; ++i) {
         const auto daggerIdx = daggerIdxs[i];
         auto &dagger = bc.monsters.arr[daggerIdx];
+        bc.monsters.gameListSpawn(daggerIdx, MonsterGroup::reptomancerSlotX(daggerIdx));
         dagger = Monster();
         dagger.construct(bc, MonsterId::DAGGER, daggerIdx);
-        bc.monsters.gameListSpawn(daggerIdx, MonsterGroup::reptomancerSlotX(daggerIdx));
         ++bc.monsters.monstersAlive;
         dagger.setMove(MMID::DAGGER_STAB);
         dagger.buff<MS::MINION>();

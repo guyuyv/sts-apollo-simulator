@@ -6,6 +6,7 @@
 #define STS_LIGHTSPEED_MONSTER_H
 
 #include <functional>
+#include <optional>
 #include <random>
 #include <map>
 #include <game/Random.h>
@@ -133,6 +134,7 @@ namespace sts {
         void die(BattleContext &bc);
         void suicideAction(BattleContext &bc);
 
+        void wakeFromDamage(BattleContext &bc);
         void attackedUnblockedHelper(BattleContext &bc, int damage);
         void attacked(BattleContext &bc, int damage);
         void damageUnblockedHelper(BattleContext &bc, int damage);
@@ -155,6 +157,7 @@ namespace sts {
         // todo make monsterData const as well and move logic to move actions
         [[nodiscard]] MMID getMoveForRoll(BattleContext &bc, int &monsterData, int roll) const;
 
+        [[nodiscard]] std::optional<int> shownPower(MonsterStatus status, const BattleContext &bc) const;
         [[nodiscard]] int calculateDamageToPlayer(const BattleContext &bc, int baseDamage) const;   // the intent
         [[nodiscard]] int calculateAttackDamageToPlayer(const BattleContext &bc, int baseDamage) const;   // the hit
         void attackPlayerHelper(BattleContext &bc, int baseDamage, int times=1);

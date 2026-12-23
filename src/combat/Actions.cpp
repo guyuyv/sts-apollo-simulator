@@ -500,13 +500,12 @@ Action Actions::SummonGremlins() {
         auto &gremlin0 = bc.monsters.arr[newGremlinIdxs[0]];
         auto &gremlin1 = bc.monsters.arr[newGremlinIdxs[1]];
 
-        gremlin0 = Monster();
-        gremlin1 = Monster();
-
-        gremlin0.construct(bc, MonsterGroup::getGremlin(bc.aiRng), newGremlinIdxs[0]);
-        bc.monsters.gameListSpawn(newGremlinIdxs[0], MonsterGroup::gremlinLeaderSlotX(newGremlinIdxs[0]) + MonsterGroup::gremlinOffsetX(gremlin0.id), true);
-        gremlin1.construct(bc, MonsterGroup::getGremlin(bc.aiRng), newGremlinIdxs[1]);
-        bc.monsters.gameListSpawn(newGremlinIdxs[1], MonsterGroup::gremlinLeaderSlotX(newGremlinIdxs[1]) + MonsterGroup::gremlinOffsetX(gremlin1.id), true);
+        for (int idx : newGremlinIdxs) {
+            const auto id = MonsterGroup::getGremlin(bc.aiRng);
+            bc.monsters.gameListSpawn(idx, MonsterGroup::gremlinLeaderSlotX(idx) + MonsterGroup::gremlinOffsetX(id), true);
+            bc.monsters.arr[idx] = Monster();
+            bc.monsters.arr[idx].construct(bc, id, idx);
+        }
         bc.monsters.monstersAlive += 2;
 
         if (bc.player.hasRelic<R::PHILOSOPHERS_STONE>()) {
@@ -535,9 +534,9 @@ Action Actions::SpawnTorchHeads() {
         for (int i = 0; i < spawnCount; ++i) {
             const auto idx = spawnIdxs[i];
             auto &torchHead = bc.monsters.arr[idx];
+            bc.monsters.gameListSpawn(idx, MonsterGroup::collectorTorchX(idx));
             torchHead = Monster();
             torchHead.construct(bc, MonsterId::TORCH_HEAD, idx);
-            bc.monsters.gameListSpawn(idx, MonsterGroup::collectorTorchX(idx));
             torchHead.initHp(bc.monsterHpRng, bc.ascension); // bug somewhere in game
             torchHead.setMove(MMID::TORCH_HEAD_TACKLE);
             torchHead.buff<MS::MINION>();

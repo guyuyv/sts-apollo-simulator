@@ -3,6 +3,7 @@
 //
 
 #include <cassert>
+#include <stdexcept>
 
 #include "combat/MonsterGroup.h"
 #include "combat/BattleContext.h"
@@ -131,22 +132,15 @@ int MonsterGroup::gameListX(int slot) const {
 }
 
 void MonsterGroup::gameListSpawn(int slot, int offsetX, bool stopAtFirst) {
+    if (gameCount >= MAX_GAME_LIST) {
+        throw std::length_error("monsters needs " + std::to_string(gameCount+1) + " rows, limit " + std::to_string(MAX_GAME_LIST));
+    }
     for (int i = 0; i < gameCount; ++i) {
         if (gameSlot[i] == slot) {
-            gameSlot[i] = -1;   // the monster that had this slot stays in the game's list, dead
+            const auto &old = arr[slot];
+            retired[i] = {old.id, std::max(0,old.curHp), old.maxHp};
+            gameSlot[i] = -1;
         }
-    }
-    if (gameCount == MAX_GAME_LIST) {   // full (it overflowed into the card piles before): drop the first dead entry
-        int dead = 0;
-        while (dead < gameCount && gameSlot[dead] != -1) ++dead;   // at most 5 entries are live, so one is found
-        if (dead == gameCount) {
-            return;   // cannot happen (5 slots); never write past the list
-        }
-        for (int i = dead; i + 1 < gameCount; ++i) {
-            gameSlot[i] = gameSlot[i + 1];
-            gameX[i] = gameX[i + 1];
-        }
-        --gameCount;
     }
     int pos = 0;
     for (int i = 0; i < gameCount; ++i) {
@@ -158,6 +152,7 @@ void MonsterGroup::gameListSpawn(int slot, int offsetX, bool stopAtFirst) {
     }
     for (int i = gameCount; i > pos; --i) {
         gameSlot[i] = gameSlot[i - 1];
+        retired[i] = retired[i - 1];
         gameX[i] = gameX[i - 1];
     }
     gameSlot[pos] = static_cast<std::int8_t>(slot);

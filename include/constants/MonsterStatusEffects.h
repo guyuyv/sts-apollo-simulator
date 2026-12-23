@@ -56,6 +56,8 @@ namespace sts {
         REGROW,
         SHIFTING,
         STASIS,
+        // Visible powers derived from the encounter or move state.
+        SPLIT, EXPLOSIVE, BACK_ATTACK, UNAWAKENED,
 
         INVALID,
     };
@@ -110,6 +112,7 @@ namespace sts {
         "Regrow",
         "Shifting",
         "Stasis",
+        "Split", "Explosive", "Back Attack", "Unawakened",
 
         "INVALID",
     };
@@ -161,6 +164,7 @@ namespace sts {
         "REGROW",
         "SHIFTING",
         "STASIS",
+        "SPLIT", "EXPLOSIVE", "BACK_ATTACK", "UNAWAKENED",
         "INVALID",
     };
 

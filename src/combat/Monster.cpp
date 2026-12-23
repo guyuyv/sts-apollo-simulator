@@ -145,6 +145,31 @@ bool Monster::hasStatusInternal(MonsterStatus s) const {
     return statusBits & (1ULL << (int)s);
 }
 
+std::optional<int> Monster::shownPower(MonsterStatus s, const BattleContext &bc) const {
+    switch (s) {
+        case MS::SPLIT:
+            if (id == MonsterId::SLIME_BOSS || id == MonsterId::ACID_SLIME_L || id == MonsterId::SPIKE_SLIME_L) return -1;
+            break;
+        case MS::EXPLOSIVE:
+            if (id == MonsterId::EXPLODER) return miscInfo;
+            break;
+        case MS::UNAWAKENED:
+            if (id == MonsterId::AWAKENED_ONE && !miscInfo && !halfDead) return -1;
+            break;
+        case MS::BACK_ATTACK:
+            if (bc.player.hasStatus<PS::SURROUNDED>() && idx != bc.player.lastTargetedMonster) return -1;
+            break;
+        case MS::STRENGTH:
+            if (strength) return strength;
+            break;
+        case MS::MINION_LEADER: case MS::ASLEEP:
+            break; // internal AI flags
+        default:
+            if (hasStatusInternal(s)) return (isBooleanPower(s) || s == MS::REACTIVE) ? -1 : getStatusInternal(s);
+    }
+    return std::nullopt;
+}
+
 int Monster::getStatusInternal(MonsterStatus s) const {
     if (s == MS::STRENGTH) {
         return strength;
@@ -313,6 +338,9 @@ void Monster::die(BattleContext &bc) {
     }
 
     const int corpseExplosion = hasStatus<MS::CORPSE_EXPLOSION>() ? getStatus<MS::CORPSE_EXPLOSION>() : 0;
+    if ((id == MonsterId::SPIRE_SHIELD || id == MonsterId::SPIRE_SPEAR) && bc.player.hasStatus<PS::SURROUNDED>()) {
+        bc.addToBot(Actions::RemoveStatus<PS::SURROUNDED>());
+    }
 
     if (hasStatus<MS::SPORE_CLOUD>()) {
         // spore cloud always has a value of 2 in game
@@ -361,6 +389,14 @@ void Monster::suicideAction(BattleContext &bc) {
     if (bc.monsters.monstersAlive == 0) {
         bc.outcome = Outcome::PLAYER_VICTORY;
     }
+}
+
+void Monster::wakeFromDamage(BattleContext &bc) {
+    setHasStatus<MS::ASLEEP>(false);
+    bc.addToBot({[slot = idx](BattleContext &b) {
+        auto &m = b.monsters.arr[slot];
+        if (!m.isDeadOrEscaped() && m.hasStatus<MS::METALLICIZE>()) m.decrementStatus<MS::METALLICIZE>(8);
+    }});
 }
 
 void Monster::attackedUnblockedHelper(BattleContext &bc, int damage) { // todo, is this supposed to be only damage > 0 ????
@@ -422,9 +458,7 @@ void Monster::attackedUnblockedHelper(BattleContext &bc, int damage) { // todo, 
         }
 
     } else if (hasStatus<MS::ASLEEP>()) {
-        // lagavulin
-        setHasStatus<MS::ASLEEP>(false);
-        decrementStatus<MS::METALLICIZE>(8);
+        wakeFromDamage(bc);
 
     } else if (hasStatus<MS::SHIFTING>()) {
         addDebuff<MS::STRENGTH>(-damage);
@@ -489,10 +523,8 @@ void Monster::damageUnblockedHelper(BattleContext &bc, int damage) {
         damage = std::min(damage, getStatus<MS::INVINCIBLE>());
         setStatus<MS::INVINCIBLE>(getStatus<MS::INVINCIBLE>() - damage);
     }
-        if (hasStatus<MS::ASLEEP>()) {
-        // lagavulin
-        setHasStatus<MS::ASLEEP>(false);
-        decrementStatus<MS::METALLICIZE>(8);
+    if (hasStatus<MS::ASLEEP>()) {
+        wakeFromDamage(bc);
     }
     if (hasStatus<MS::SHIFTING>()) {
         addDebuff<MS::STRENGTH>(-damage);

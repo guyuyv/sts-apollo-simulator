@@ -26,9 +26,12 @@ namespace sts {
         static constexpr int MAX_GAME_LIST = 64;
         int gameCount = 0;
         std::array<std::int8_t, MAX_GAME_LIST> gameSlot{};
+        struct RetiredMonster { MonsterId id; int hp, maxHp; };
+        std::array<RetiredMonster, MAX_GAME_LIST> retired{};
         std::array<std::int16_t, MAX_GAME_LIST> gameX{};
 
         void gameListInit(MonsterEncounter encounter);
+        // Call before replacing arr[slot]: the old monster stays in the display list.
         void gameListSpawn(int slot, int offsetX, bool stopAtFirst=false);
         [[nodiscard]] int gameListX(int slot) const;
         static int gremlinLeaderSlotX(int slot);
