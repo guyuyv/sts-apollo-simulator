@@ -57,20 +57,18 @@ void initNodes(Map &map) {
 Map Map::fromSeed(std::uint64_t seed, int ascension, int act, bool setBurning) {
     Map map;
     auto offset = act == 1 ? 1 : act*(100*(act-1));
-    Random mapRng(seed+offset);
+    map.rng = Random(seed+offset);
     initNodes(map);
-    createPaths(map, mapRng);
+    createPaths(map, map.rng);
     filterRedundantEdgesFromFirstRow(map);
-    assignRooms(map, mapRng, ascension);
-    if (setBurning) {
-        assignBurningElite(map, mapRng);
-        map.burningEliteBuff = mapRng.random(0,3);
-    }
+    assignRooms(map, map.rng, ascension);
+    if (setBurning) assignBurningElite(map, map.rng);
     return map;
 }
 
-Map Map::act4Map() {
+Map Map::act4Map(std::uint64_t seed) {
     Map map;
+    map.rng = Random(seed + 4 * 300);
     initNodes(map);
     auto &restNode = map.getNode(3,0);
     auto &shopNode = map.getNode(3,1);

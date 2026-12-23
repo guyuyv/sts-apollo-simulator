@@ -9,6 +9,7 @@
 #include <string>
 
 #include "constants/Rooms.h"
+#include "game/Random.h"
 
 namespace sts {
 
@@ -34,6 +35,7 @@ namespace sts {
     };
 
     struct Map {
+        Random rng;
         int burningEliteX = -1;
         int burningEliteY = -1;
         int burningEliteBuff = -1;
@@ -46,7 +48,7 @@ namespace sts {
         [[nodiscard]] const MapNode &getNode(int x, int y) const;
         [[nodiscard]] std::string toString(bool showRoomSymbols=true) const;
         static Map fromSeed(std::uint64_t seed, int ascension= 0, int act= 1, bool assignBurningElite=false);
-        static Map act4Map();
+        static Map act4Map(std::uint64_t seed=0);
 
         void normalizeParents();
     };
