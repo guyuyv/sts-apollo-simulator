@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#include "env/Env.h"
+#include "env/PolicyFrame.h"
 
 using namespace sts;
 using namespace sts::env;
@@ -25,15 +25,22 @@ std::uint64_t fnv(const void *data, std::size_t n, std::uint64_t h = 14695981039
     return h;
 }
 
+bool checkPolicy=false;
 struct Frame {
-    std::vector<float> obs = std::vector<float>(OBS_SIZE);
-    std::uint8_t mask[N_ACTIONS];
+    PolicyFrame policy;
+    std::vector<float> legacy=std::vector<float>(LEGACY_OBS_SIZE);
+    std::vector<float> &obs=checkPolicy ? policy.values : legacy;
+    std::uint8_t *mask=policy.mask.data();
 };
 
+bool advance(Env &e,int a) {
+    return checkPolicy ? e.stepPolicy(e.decisionId,a) : e.step(a);
+}
+
 std::uint64_t frameHash(const Env &e, Frame &f) {
-    e.observe(f.obs.data());
-    e.mask(f.mask);
-    return fnv(f.mask, N_ACTIONS, fnv(f.obs.data(), sizeof(float) * OBS_SIZE));
+    if (checkPolicy) e.observePolicy(f.policy);
+    else { e.observe(f.obs.data()); e.mask(f.mask); }
+    return fnv(f.mask, N_ACTIONS, fnv(f.obs.data(), sizeof(float) * f.obs.size()));
 }
 
 CharacterClass gChar = CharacterClass::IRONCLAD;   // argv: the character every check / bench run uses
@@ -76,30 +83,39 @@ int pick(const std::uint8_t *mask, std::mt19937_64 &rng) {
     return n ? valid[rng() % n] : -1;
 }
 
-// Plays one game; returns the hash of every (obs, mask, action) and fills actions.
-std::uint64_t play(Env &e, std::uint64_t seed, int asc, std::uint64_t policySeed, std::vector<int> *actions = nullptr) {
+struct Trace {
+    std::vector<int> actions;
+    std::vector<std::uint64_t> frames;
+};
+
+std::uint64_t play(Env &e, std::uint64_t seed, int asc, std::uint64_t policySeed, Trace *trace = nullptr) {
     resetGame(e, seed, asc);
     std::mt19937_64 rng(policySeed);
     Frame f;
     std::uint64_t h = 0;
+    auto recordFrame = [&] {
+        const auto hash = frameHash(e, f);
+        if (trace) trace->frames.push_back(hash);
+        h = fnv(&h, sizeof h, hash);
+    };
     for (int s = 0; s < MAX_STEPS && !e.done(); ++s) {
-        h = fnv(&h, sizeof h, frameHash(e, f));
+        recordFrame();
         if (gFuzz && e.inBattle && e.bc.inputState == InputState::CARD_SELECT)
             ++gSelectSeen[static_cast<int>(e.bc.cardSelectInfo.cardSelectTask) & 63];
         const int a = pick(f.mask, rng);
         if (a < 0) { std::fprintf(stderr, "seed %llu: no valid action at step %d\n", (unsigned long long)seed, s); break; }
-        if (actions) actions->push_back(a);
+        if (trace) trace->actions.push_back(a);
         if (std::getenv("STS_ENV_TRACE"))
             std::fprintf(stderr, "seed %llu step %d screen %d battle %d input %d action %d\n", (unsigned long long)seed, s,
                          static_cast<int>(e.gc.screenState), e.inBattle, static_cast<int>(e.bc.inputState), a);
         const auto screenBefore = static_cast<int>(e.gc.screenState);
-        const bool ok = e.step(a);
+        const bool ok = advance(e,a);
         if (std::getenv("STS_ENV_TRACE"))
             for (const auto &c : e.gc.deck.cards)
                 if (c.id == CardId::INVALID) std::fprintf(stderr, "INVALID card in deck after action %d on screen %d\n", a, screenBefore);
         if (!ok) { std::fprintf(stderr, "seed %llu: step refused a masked action %d\n", (unsigned long long)seed, a); break; }
     }
-    h = fnv(&h, sizeof h, frameHash(e, f));
+    recordFrame();
     return h;
 }
 
@@ -113,13 +129,17 @@ void perturbHidden(Env &e, std::uint64_t salt) {
     for (Random *r : {&g.aiRng, &g.cardRandomRng, &g.cardRng, &g.eventRng, &g.mathUtilRng, &g.merchantRng, &g.miscRng,
                       &g.monsterHpRng, &g.monsterRng, &g.neowRng, &g.potionRng, &g.relicRng, &g.shuffleRng, &g.treasureRng})
         scramble(*r);
+    if (g.map) {
+        g.map = std::make_shared<Map>(*g.map); // perturb only this clone's hidden map stream
+        scramble(g.map->rng);
+    }
     std::mt19937_64 rng(salt);
     std::shuffle(g.commonRelicPool.begin(), g.commonRelicPool.end(), rng);
     std::shuffle(g.eventList.begin(), g.eventList.end(), rng);
     std::shuffle(g.monsterList.begin(), g.monsterList.end(), rng);
     if (e.inBattle) {
         auto &b = e.bc;
-        for (Random *r : {&b.aiRng, &b.cardRandomRng, &b.miscRng, &b.monsterHpRng, &b.potionRng, &b.shuffleRng}) scramble(*r);
+        for (Random *r : {&b.aiRng, &b.cardRandomRng, &b.cardRng, &b.miscRng, &b.monsterHpRng, &b.potionRng, &b.shuffleRng}) scramble(*r);
         // Secret Weapon / Technique grids show a fixed order once open: keep their grid rng (it is the shown order).
         if (b.inputState != InputState::CARD_SELECT) {
             std::shuffle(b.cards.drawPile.begin(), b.cards.drawPile.end(), rng);
@@ -127,7 +147,7 @@ void perturbHidden(Env &e, std::uint64_t salt) {
     }
 }
 
-void check(int games, int asc, int control) {
+bool check(int games, int asc, int control) {
     const std::uint64_t base = 0x5157534D31ULL;   // fixed seed list: base + i (no seed picking)
     // 1. determinism + slot reuse: a reused env and a fresh env give the same stream
     Env reused;
@@ -153,9 +173,12 @@ void check(int games, int asc, int control) {
     long clones = 0, leaks = 0, leakSteps = 0;
     Frame fa, fb;
     for (int i = 0; i < games; ++i) {
-        std::vector<int> acts;
+        Trace trace;
         Env tmp;
-        play(tmp, base + i, asc, 7 + i, &acts);
+        tmp.leakControl = control;
+        play(tmp, base + i, asc, 7 + i, &trace);
+        if (!tmp.done()) fail("incomplete reference game " + std::to_string(i));
+        const auto &acts = trace.actions;
         Env e;
         resetGame(e, base + i, asc);
         e.leakControl = control;
@@ -164,15 +187,25 @@ void check(int games, int asc, int control) {
                 Env c = e;   // clone
                 Env d = e;   // diverging clone
                 std::mt19937_64 r2(s);
-                for (int k = 0; k < 50 && !d.done(); ++k) { d.mask(fb.mask); d.step(pick(fb.mask, r2)); }
-                for (std::size_t k = s; k < acts.size() && k < s + 200; ++k) c.step(acts[k]);
-                Env cont = e;
-                for (std::size_t k = s; k < acts.size() && k < s + 200; ++k) cont.step(acts[k]);
-                if (frameHash(c, fa) != frameHash(cont, fb)) {
-                    int k = 0;
-                    while (k < OBS_SIZE && fa.obs[k] == fb.obs[k]) ++k;
-                    fail("clone, game " + std::to_string(i) + " step " + std::to_string(s) + " (first obs diff " +
-                         std::to_string(k) + ")");
+                for (int k = 0; k < 50 && !d.done(); ++k) {
+                    if (checkPolicy) d.observePolicy(fb.policy); else d.mask(fb.mask);
+                    if (!advance(d, pick(fb.mask, r2))) {
+                        fail("diverging clone refused a masked action");
+                        break;
+                    }
+                }
+                // Two copies can lose exactly the same navigation state. Use the uncopied run.
+                for (std::size_t k = s; ; ++k) {
+                    if (frameHash(c, fa) != trace.frames[k]) {
+                        fail("clone, game " + std::to_string(i) + " copied at " + std::to_string(s) +
+                             " diverged at step " + std::to_string(k));
+                        break;
+                    }
+                    if (k == acts.size() || k == s + 200) break;
+                    if (!advance(c, acts[k])) {
+                        fail("clone rejected recorded action at step " + std::to_string(k));
+                        break;
+                    }
                 }
                 ++clones;
 
@@ -183,7 +216,7 @@ void check(int games, int asc, int control) {
                 if (ho != eo) {
                     ++leaks;
                     int firstDiff = -1;
-                    for (int k = 0; k < OBS_SIZE; ++k) if (fa.obs[k] != fb.obs[k]) { firstDiff = k; break; }
+                    for (int k = 0; k < fa.obs.size(); ++k) if (fa.obs[k] != fb.obs[k]) { firstDiff = k; break; }
                     int maskDiff = -1;
                     for (int k = 0; k < N_ACTIONS; ++k) if (fa.mask[k] != fb.mask[k]) { maskDiff = k; break; }
                     if (leaks <= 10)
@@ -191,11 +224,12 @@ void check(int games, int asc, int control) {
                                     firstDiff >= 0 ? fa.obs[firstDiff] : 0.0f, firstDiff >= 0 ? fb.obs[firstDiff] : 0.0f, maskDiff);
                 }
             }
-            e.step(acts[s]);
+            if (!advance(e,acts[s])) fail("recorded action rejected");
         }
     }
     if (leaks) fail("hidden-state leak at " + std::to_string(leaks) + " of " + std::to_string(leakSteps) + " states");
     std::printf("clone: %ld clones; hidden-state perturbation: %ld states\n", clones, leakSteps);
+    return leaks>0 && failures==1;
 }
 
 struct Stats { std::uint64_t steps = 0, games = 0, floors = 0, wins = 0; };
@@ -215,12 +249,11 @@ void bench(int threads, double seconds, int asc) {
             while (!stop.load(std::memory_order_relaxed)) {
                 e.reset(seed++, asc, true, gChar);
                 for (int s = 0; s < MAX_STEPS && !e.done() && !stop.load(std::memory_order_relaxed); ++s) {
-                    e.observe(f.obs.data());
-                    e.mask(f.mask);
+                    e.observePolicy(f.policy);
                     sink += f.obs[0];
                     const int a = pick(f.mask, rng);
                     if (a < 0) break;
-                    e.step(a);
+                    advance(e, a);
                     ++st[t].steps;
                 }
                 ++st[t].games;
@@ -239,13 +272,17 @@ void bench(int threads, double seconds, int asc) {
     std::printf("{\"threads\":%d,\"ascension\":%d,\"seconds\":%.2f,\"steps\":%llu,\"games\":%llu,\"steps_per_s\":%.0f,"
                 "\"games_per_s\":%.1f,\"mean_floor\":%.2f,\"obs_floats\":%d,\"actions\":%d}\n",
                 threads, asc, dt, (unsigned long long)tot.steps, (unsigned long long)tot.games, tot.steps / dt,
-                tot.games / dt, tot.games ? double(tot.floors) / tot.games : 0.0, OBS_SIZE, N_ACTIONS);
+                tot.games / dt, tot.games ? double(tot.floors) / tot.games : 0.0, policySchema().at("size").get<int>(), N_ACTIONS);
 }
 
 }  // namespace
 
 int main(int argc, char **argv) {
-    const std::string mode = argc > 1 ? argv[1] : "check";
+    std::string mode = argc > 1 ? argv[1] : "check";
+    if (mode == "policy") mode = "check";
+    if (mode == "policy-control") mode = "control";
+    checkPolicy = mode != "legacy-check" && mode != "legacy-control";
+    if (!checkPolicy) mode = mode.substr(7);
     const int charArg = mode == "check" || mode == "deck" ? 4 : mode == "bench" ? 5 : mode == "control" ? 3 : 0;
     if (charArg && argc > charArg) {
         std::string c = argv[charArg];
@@ -273,9 +310,9 @@ int main(int argc, char **argv) {
     if (mode == "control") {   // negative controls: a planted leak must be caught
         for (int control = 1; control <= 2; ++control) {
             failures = 0;
-            check(argc > 2 ? std::atoi(argv[2]) : 20, 0, control);
-            std::printf("control %d: %s\n", control, failures ? "caught" : "MISSED");
-            if (!failures) return 1;
+            const bool caught=check(argc > 2 ? std::atoi(argv[2]) : 20, 0, control);
+            std::printf("control %d: %s\n", control, caught ? "caught" : "MISSED");
+            if (!caught) return 1;
         }
         return 0;
     }
@@ -283,7 +320,7 @@ int main(int argc, char **argv) {
         bench(argc > 2 ? std::atoi(argv[2]) : 1, argc > 3 ? std::atof(argv[3]) : 5.0, argc > 4 ? std::atoi(argv[4]) : 0);
         return 0;
     }
-    std::fprintf(stderr, "usage: sts_env_check check <games> [asc] [character] | control <games> [character] | "
+    std::fprintf(stderr, "usage: sts_env_check check|legacy-check <games> [asc] [character] | control|legacy-control <games> [character] | "
                          "bench <threads> <seconds> [asc] [character]\n");
     return 2;
 }

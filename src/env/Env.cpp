@@ -6,6 +6,7 @@
 #include <array>
 #include <iterator>
 #include <random>
+#include <stdexcept>
 
 #include "constants/MonsterIntents.h"
 #include "sim/search/Action.h"
@@ -45,8 +46,9 @@ int sts::env::shownRelicCounter(const RelicInstance &r, bool inBattle, const Bat
             const bool implant = inBattle && bc.monsters.arr[0].id == MonsterId::WRITHING_MASS && bc.monsters.arr[0].miscInfo;
             return std::max(r.data - (implant ? 1 : 0), 0);
         }
+        case RelicId::MAW_BANK: return r.data == 0 ? -2 : -1;
+        case RelicId::WING_BOOTS: return r.data;
         case RelicId::MATRYOSHKA:
-        case RelicId::WING_BOOTS:
         case RelicId::NLOTHS_HUNGRY_FACE: return r.data > 0 ? r.data : -1;
         case RelicId::TINY_CHEST:
         case RelicId::GIRYA: return r.data;
@@ -65,6 +67,12 @@ float id1(int v) { return static_cast<float>(v + 1); }
 bool matchFaceDown(const GameContext &gc, int p) {   // as isValidMatchAndKeepEventAction
     const auto &cards = gc.info.toSelectCards;
     return p >= 0 && p < cards.size() && cards[p].card.id != CardId::INVALID && cards[p].deckIdx != 0;
+}
+
+bool confirmsSingleHandPick(const BattleContext &bc) {
+    const auto task = bc.cardSelectInfo.cardSelectTask;
+    return bc.inputState == InputState::CARD_SELECT && (task == CardSelectTask::DUAL_WIELD ||
+            task == CardSelectTask::WARCRY || task == CardSelectTask::NIGHTMARE);
 }
 
 bool isMultiTask(CardSelectTask t) {
@@ -134,6 +142,7 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
                 const std::vector<CardId> &startCards, bool startThin) {
     gc = GameContext(character, seed, ascension);
     gc.setFinalActAvailable(finalActAvailable);
+    gc.interactiveDecisions = true;
     for (const auto id : startCards) gc.deck.obtainRaw(Card(id));
     if (startThin) {
         int strikes = 2, defends = 2;
@@ -151,6 +160,10 @@ void Env::reset(std::uint64_t seed, int ascension, bool finalActAvailable, Chara
     bc = BattleContext();
     inBattle = false;
     steps = 0;
+    ++decisionId;
+    rewardIndex = -1;
+    shopOpen = bossOpen = directReward = false;
+    roomPrompts = 0;
     multiSel.clear();
     matchFirst = -1;
     matchSeen.fill(CardId::INVALID);
@@ -248,6 +261,7 @@ void Env::logBefore(int a, Source &src, Event &ev) {
             src = gc.curEvent == Event::NEOW ? Source::NEOW : Source::EVENT;
             ev = gc.curEvent;
             break;
+        case ScreenState::CALLING_BELL_CONFIRM:
         case ScreenState::CARD_SELECT: src = pendingSource; ev = pendingEvent; break;
         default: src = Source::OTHER; break;
     }
@@ -284,7 +298,7 @@ void Env::logAfter(Source src, Event ev) {
     if (inBattle) {
         return;   // the deck is compared again when the fight ends
     }
-    if (gc.screenState == ScreenState::CARD_SELECT && src != Source::OTHER) {
+    if ((gc.screenState == ScreenState::CARD_SELECT || gc.screenState == ScreenState::CALLING_BELL_CONFIRM) && src != Source::OTHER) {
         pendingSource = src;   // a deck grid opened by this step (or still open): its picks belong to this source
         pendingEvent = ev;
     }
@@ -369,22 +383,101 @@ search::GameAction Env::choiceAction(int i) const {
     }
 }
 
+std::array<EventChoice, 2> Env::shiningLightChoices() const {
+    if (inBattle || done() || gc.screenState != ScreenState::EVENT_SCREEN || gc.curEvent != Event::SHINING_LIGHT) {
+        throw std::logic_error("not at a Shining Light decision");
+    }
+    EventChoice enter{"enter", false, -1, std::nullopt, std::nullopt};
+    if (isValid(ACT_CHOOSE)) {
+        // The label says two even when only one card can actually upgrade.
+        enter = {"enter", true, ACT_CHOOSE, gc.info.hpAmount0, 2};
+    }
+    return {enter, EventChoice{"leave", true, ACT_CHOOSE + 1, std::nullopt, std::nullopt}};
+}
+
+std::vector<GeneticPreview> Env::geneticPreviews() const {
+    std::vector<GeneticPreview> previews;
+    if (!inBattle || done() || bc.outcome != Outcome::UNDECIDED || bc.inputState != InputState::PLAYER_NORMAL) return previews;
+    for (int h = 0; h < bc.cards.cardsInHand; ++h) {
+        const auto &card = bc.cards.hand[h];
+        if (card.id == CardId::GENETIC_ALGORITHM) {
+            previews.push_back({h, card.specialData, bc.calculateCardBlock(card.specialData)});
+        }
+    }
+    return previews;
+}
+
+std::vector<ClawPreview> Env::clawPreviews() const {
+    std::vector<ClawPreview> previews;
+    if (!inBattle || done() || bc.outcome != Outcome::UNDECIDED || bc.inputState != InputState::PLAYER_NORMAL) return previews;
+    for (int h = 0; h < bc.cards.cardsInHand; ++h) {
+        const auto &card = bc.cards.hand[h];
+        if (card.id != CardId::CLAW) continue;
+        ClawPreview row{};
+        row.hand_index = h;
+        row.base_damage = (card.upgraded ? 5 : 3) + card.specialData;
+        row.card_damage = std::max(0, static_cast<int>(bc.calculateCardDamageToPlayer(card, row.base_damage)));
+        for (int t = 0; t < bc.monsters.monsterCount; ++t) {
+            const auto &monster = bc.monsters.arr[t];
+            if (!monster.isTargetable()) continue;
+            row.target_present[t] = true;
+            row.damage_by_target[t] = bc.calculateCardDamage(card, t, row.base_damage);
+        }
+        previews.push_back(row);
+    }
+    return previews;
+}
+
+std::vector<RitualDaggerPreview> Env::ritualDaggerPreviews() const {
+    std::vector<RitualDaggerPreview> previews;
+    if (!inBattle || done() || bc.outcome != Outcome::UNDECIDED || bc.inputState != InputState::PLAYER_NORMAL) return previews;
+    for (int h = 0; h < bc.cards.cardsInHand; ++h) {
+        const auto &card = bc.cards.hand[h];
+        if (card.id != CardId::RITUAL_DAGGER) continue;
+        RitualDaggerPreview row{};
+        row.hand_index = h;
+        row.base_damage = card.specialData;
+        row.card_damage = std::max(0, static_cast<int>(bc.calculateCardDamageToPlayer(card, row.base_damage)));
+        previews.push_back(row);
+    }
+    return previews;
+}
+
+std::vector<GlassKnifePreview> Env::glassKnifePreviews() const {
+    std::vector<GlassKnifePreview> previews;
+    if (!inBattle || done() || bc.outcome != Outcome::UNDECIDED || bc.inputState != InputState::PLAYER_NORMAL) return previews;
+    for (int h = 0; h < bc.cards.cardsInHand; ++h) {
+        const auto &card = bc.cards.hand[h];
+        if (card.id != CardId::GLASS_KNIFE) continue;
+        GlassKnifePreview row{};
+        row.hand_index = h;
+        row.base_damage = std::max(0, (card.upgraded ? 12 : 8) - card.specialData);
+        row.card_damage = std::max(0, static_cast<int>(bc.calculateCardDamageToPlayer(card, row.base_damage)));
+        previews.push_back(row);
+    }
+    return previews;
+}
+
 int Env::choiceCount() const {
+    int count = 0;
     if (inBattle) {
         if (bc.inputState != InputState::CARD_SELECT) return 0;
-        return N_CHOICES;
+        count = isMultiTask(bc.cardSelectInfo.cardSelectTask) ? multiRange(bc) : N_CHOICES;
+    } else {
+        switch (gc.screenState) {
+            case ScreenState::EVENT_SCREEN: count = gc.curEvent == Event::MATCH_AND_KEEP ? 12 : 16; break;
+            case ScreenState::REWARDS: count = static_cast<int>(search::GameAction::getAllActionsInState(gc).size()); break;
+            case ScreenState::SHOP_ROOM: count = SHOP_LEAVE + 1; break;
+            case ScreenState::BOSS_RELIC_REWARDS: count = 4; break;
+            case ScreenState::CARD_SELECT: count = static_cast<int>(gc.info.toSelectCards.size()); break;
+            case ScreenState::MAP_SCREEN: count = 7; break;
+            case ScreenState::TREASURE_ROOM: count = 2; break;
+            case ScreenState::REST_ROOM: count = 7; break;
+            default: break;
+        }
     }
-    switch (gc.screenState) {
-        case ScreenState::EVENT_SCREEN: return gc.curEvent == Event::MATCH_AND_KEEP ? 12 : 16;
-        case ScreenState::REWARDS: return static_cast<int>(search::GameAction::getAllActionsInState(gc).size());
-        case ScreenState::SHOP_ROOM: return SHOP_LEAVE + 1;
-        case ScreenState::BOSS_RELIC_REWARDS: return 4;
-        case ScreenState::CARD_SELECT: return gc.info.toSelectCards.size();
-        case ScreenState::MAP_SCREEN: return 7;
-        case ScreenState::TREASURE_ROOM: return 2;
-        case ScreenState::REST_ROOM: return 7;
-        default: return 0;
-    }
+    if (count > N_CHOICES) throw std::length_error("choice table exceeds action capacity (64)");
+    return count;
 }
 
 bool Env::combatChoiceValid(int i) const {
@@ -398,6 +491,7 @@ bool Env::combatChoiceValid(int i) const {
                           bc.cardSelectInfo.pickCount;
         return picked || multiSel.size() < std::min(limit, 10);   // picking again un-picks
     }
+    if (confirmsSingleHandPick(bc) && !multiSel.empty()) return i == multiSel[0] && i < bc.cards.cardsInHand;
     return search::Action(search::ActionType::SINGLE_CARD_SELECT, i).isValidAction(bc);
 }
 
@@ -425,6 +519,7 @@ bool Env::isValid(int a) const {
         }
         if (a == ACT_END_TURN) return search::Action(search::ActionType::END_TURN).isValidAction(bc);
         if (a < ACT_CONFIRM) return combatChoiceValid(a - ACT_CHOOSE);
+        if (confirmsSingleHandPick(bc)) return multiSel.size() == 1;
         if (!isMultiSelect()) return false;
         // DiscardAction: exactly pickCount cards (the screen opens only when the hand holds more); Meditate: exactly
         // pickCount (the screen opens only when the discard pile holds more)
@@ -439,6 +534,12 @@ bool Env::isValid(int a) const {
         const auto bits = 0x80000000U | (discard ? 0x40000000U : 0U) | static_cast<std::uint32_t>(s);
         return search::GameAction(bits).isValidAction(gc);
     }
+    if (gc.screenState == ScreenState::VICTORY_ROOM) return a == ACT_CHOOSE;
+    if (gc.screenState == ScreenState::BOSS_INTERMISSION || gc.screenState == ScreenState::CALLING_BELL_CONFIRM) return a == ACT_CONFIRM;
+    if (gc.hasCardPreview() && gc.info.previewCardIdx >= 0) {
+        return a == ACT_CANCEL_PREVIEW || a == ACT_CONFIRM;
+    }
+    if (a == ACT_EXIT_GRID) return gc.screenState == ScreenState::CARD_SELECT && gc.info.gridReturn != ScreenState::INVALID;
     if (a < ACT_CHOOSE || a >= ACT_CONFIRM) {
         return false;
     }
@@ -458,6 +559,7 @@ void Env::mask(std::uint8_t *out) const {
     }
     if (inBattle) {
         if (bc.inputState == InputState::CARD_SELECT) {
+            for (int a = ACT_POTION; a < ACT_END_TURN; ++a) out[a] = isValid(a);
             for (int i = 0; i < N_CHOICES; ++i) out[ACT_CHOOSE + i] = combatChoiceValid(i);
             out[ACT_CONFIRM] = isValid(ACT_CONFIRM);
             return;
@@ -466,6 +568,8 @@ void Env::mask(std::uint8_t *out) const {
         return;
     }
     for (int a = ACT_POTION; a < ACT_END_TURN; ++a) out[a] = isValid(a);
+    out[ACT_EXIT_GRID] = isValid(ACT_EXIT_GRID);
+    out[ACT_CONFIRM] = isValid(ACT_CONFIRM);
     const int n = std::min(choiceCount(), N_CHOICES);
     for (int i = 0; i < n; ++i) out[ACT_CHOOSE + i] = isValid(ACT_CHOOSE + i);
 }
@@ -475,6 +579,7 @@ bool Env::step(int a) {
         return false;
     }
     ++steps;
+    ++decisionId;
     Source src = Source::OTHER;
     Event ev = Event::INVALID;
     if (record) logBefore(a, src, ev);
@@ -577,19 +682,30 @@ void Env::qualityAfter(int a, const std::array<int, 5> &hpBlock, const std::arra
 
 void Env::stepValid(int a) {
     if (inBattle) {
-        if (a >= ACT_CHOOSE && a < ACT_CONFIRM && isMultiSelect()) {
+        if (a >= ACT_CHOOSE && a < ACT_CONFIRM && (confirmsSingleHandPick(bc) || isMultiSelect())) {
             const int i = a - ACT_CHOOSE;
             auto it = std::find(multiSel.begin(), multiSel.end(), i);
             if (it != multiSel.end()) {
+                // HandCardSelectScreen appends the returned card; grid cards stay in place.
+                const auto task = bc.cardSelectInfo.cardSelectTask;
+                const bool hand = task != CardSelectTask::SCRY && task != CardSelectTask::MEDITATE;
+                if (hand) {
+                    auto first = bc.cards.hand.begin();
+                    std::rotate(first+i, first+i+1, first+bc.cards.cardsInHand);
+                }
                 fixed_list<int, 10> rest;
-                for (auto x : multiSel) if (x != i) rest.push_back(x);
+                for (auto x : multiSel) if (x != i) rest.push_back(hand && x > i ? x-1 : x);
                 multiSel = rest;
             } else {
                 multiSel.push_back(i);
             }
             return;
         }
-        if (a == ACT_CONFIRM) {
+        if (a == ACT_CONFIRM && confirmsSingleHandPick(bc)) {
+            const int selected = multiSel[0];
+            multiSel.clear();
+            search::Action(search::ActionType::SINGLE_CARD_SELECT, selected).execute(bc);
+        } else if (a == ACT_CONFIRM) {
             int bits = 0;
             for (auto x : multiSel) if (x < 10) bits |= 1 << x;   // the search encoding holds 10; order is used
             const auto order = multiSel;
@@ -616,7 +732,40 @@ void Env::stepValid(int a) {
         afterGameStep();
         return;
     }
+    if (gc.screenState == ScreenState::CALLING_BELL_CONFIRM) {
+        gc.resolveCallingBell();
+        afterGameStep();
+        return;
+    }
+    if (gc.screenState == ScreenState::VICTORY_ROOM) {
+        if (++gc.info.phase == 4) gc.transitionToAct(4);
+        afterGameStep();
+        return;
+    }
+    if (gc.screenState == ScreenState::BOSS_INTERMISSION) {
+        gc.regainControl();
+        afterGameStep();
+        return;
+    }
+    if (a == ACT_EXIT_GRID) {
+        gc.screenState = gc.info.gridReturn;
+        gc.info.gridReturn = ScreenState::INVALID;
+        return;
+    }
     const int i = a - ACT_CHOOSE;
+    if (gc.hasCardPreview()) {
+        if (gc.info.previewCardIdx < 0) {
+            gc.info.previewCardIdx = i;
+        } else {
+            const int picked = gc.info.previewCardIdx;
+            gc.info.previewCardIdx = -1;
+            if (a == ACT_CONFIRM) {
+                gc.chooseSelectCardScreenOption(picked);
+                afterGameStep();
+            }
+        }
+        return;
+    }
     if (gc.screenState == ScreenState::EVENT_SCREEN && gc.curEvent == Event::MATCH_AND_KEEP) {
         matchSeen[i] = gc.info.toSelectCards[i].card.id;   // the player sees the card it flips
         if (matchFirst < 0) {
@@ -635,7 +784,7 @@ void Env::stepValid(int a) {
 }
 
 void Env::observe(float *out) const {
-    std::memset(out, 0, sizeof(float) * OBS_SIZE);
+    std::memset(out, 0, sizeof(float) * LEGACY_OBS_SIZE);
 
     // ---- global
     float *g = out + OBS_GLOBAL;
@@ -671,7 +820,8 @@ void Env::observe(float *out) const {
     } else if (gc.screenState == ScreenState::CARD_SELECT) {
         g[26] = static_cast<float>(gc.info.selectScreenType);
         g[27] = static_cast<float>(gc.info.toSelectCount);
-        g[28] = static_cast<float>(gc.info.haveSelectedCards.size());
+        g[28] = static_cast<float>(gc.info.haveSelectedCards.size() + (gc.info.previewCardIdx >= 0));
+        g[30] = static_cast<float>(gc.info.previewCardIdx + 1);
     }
     g[29] = static_cast<float>(matchFirst);
     if (!battle && gc.screenState == ScreenState::TREASURE_ROOM) {
@@ -848,9 +998,18 @@ void Env::observe(float *out) const {
                 for (int i = 0; i < 3; ++i) choice(i, ChoiceKind::RELIC, id1(static_cast<int>(in.bossRelics[i])));
                 choice(3, ChoiceKind::SKIP);
                 break;
+            case ScreenState::CALLING_BELL_CONFIRM:
+                cardChoice(0, CardId::CURSE_OF_THE_BELL, false);
+                break;
             case ScreenState::CARD_SELECT:
-                for (int i = 0; i < in.toSelectCards.size() && i < N_CHOICES; ++i)
-                    cardChoice(i, in.toSelectCards[i].card.id, in.toSelectCards[i].card.upgraded);
+                if (in.previewCardIdx >= 0) {
+                    choice(0, ChoiceKind::CANCEL);
+                    const auto &preview = in.toSelectCards[in.previewCardIdx].card;
+                    cardChoice(1, preview.id, preview.upgraded);   // shown in the confirmation, not selectable
+                } else {
+                    for (int i = 0; i < in.toSelectCards.size() && i < N_CHOICES; ++i)
+                        cardChoice(i, in.toSelectCards[i].card.id, in.toSelectCards[i].card.upgraded);
+                }
                 break;
             case ScreenState::MAP_SCREEN:
                 if (gc.curMapNodeY == 14) {
@@ -912,6 +1071,8 @@ void Env::observe(float *out) const {
     // Watcher: Mental Fortress, Rushdown amounts (powers without a PlayerStatus entry; stance is cl[1])
     cl[CLASS_WATCHER] = static_cast<float>(bc.watcher.mentalFortress);
     cl[CLASS_WATCHER + 1] = static_cast<float>(bc.watcher.rushdown);
+    cl[CLASS_WATCHER + 2] = static_cast<float>(bc.watcher.nirvana);
+    cl[CLASS_WATCHER + 3] = static_cast<float>(bc.watcher.study);
     for (int h = 0; h < bc.cards.cardsInHand && h < 10; ++h) {
         const auto &ci = bc.cards.hand[h];
         cl[CLASS_RETAIN + h] = ci.retain || ci.hasSelfRetain() ? 1.0f : 0.0f;
@@ -959,10 +1120,8 @@ void Env::observe(float *out) const {
         }
         for (int k = static_cast<int>(MonsterStatus::ARTIFACT); k < N_MONSTER_STATUS; ++k) {
             const auto st = static_cast<MonsterStatus>(k);
-            if (st == MonsterStatus::STRENGTH) {
-                q[MONSTER_BASE + k] = static_cast<float>(m.strength);
-            } else if (m.hasStatusInternal(st)) {
-                q[MONSTER_BASE + k] = static_cast<float>(m.getStatusInternal(st));
+            if (auto shown = m.shownPower(st, bc)) {
+                q[MONSTER_BASE + k] = *shown == -1 && st != MS::STRENGTH ? 1.0f : static_cast<float>(*shown);
             }
         }
     }

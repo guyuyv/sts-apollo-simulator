@@ -20,7 +20,7 @@
 #include "constants/RelicPotionFacts.h"
 #include "constants/Relics.h"
 #include "constants/Rooms.h"
-#include "env/Env.h"
+#include "env/PolicyFrame.h"
 
 namespace py = pybind11;
 using namespace sts;
@@ -144,34 +144,55 @@ py::dict episodeDict(const Env &e) {
 // index aliases one element.)
 std::vector<py::ssize_t> shape1(int n) { return {n}; }
 
-// A batch of envs stepped together. A slot that ends (game over, or max_steps env steps: truncated) keeps its last
-// observation in final_obs, is reset at once with the next seed of its own sequence (seed_i, seed_i + n, ...), and
-// its finished run is kept for pop_episodes(). Results do not depend on the thread count (one thread per slot per call).
+py::dict tableViews(const py::array_t<float> &obs) {
+    py::dict result;
+    for (int id=RUN; id<=ACTIONS; ++id) {
+        const auto &t=layout(Table(id));
+        std::vector<py::ssize_t> shape{t.rows,t.width()}, strides{t.width()*4,4};
+        if (obs.ndim()==2) {
+            shape.insert(shape.begin(),obs.shape(0));
+            strides.insert(strides.begin(),obs.strides(0));
+        }
+        py::array_t<float> view(shape,strides,obs.data()+t.offset,obs);
+        view.attr("setflags")(false);
+        result[t.name]=view;
+    }
+    return result;
+}
+
+py::dict frame(const Env &e) {
+    if (!e.decisionId) throw std::logic_error("reset before observing");
+    PolicyFrame f;
+    e.observePolicy(f);
+    py::array_t<float> data(shape1(f.values.size()));
+    py::array_t<std::uint8_t> mask(shape1(N_ACTIONS));
+    std::copy(f.values.begin(), f.values.end(), data.mutable_data());
+    std::copy(f.mask.begin(), f.mask.end(), mask.mutable_data());
+    py::dict out;
+    out["tables"] = tableViews(data);
+    out["mask"] = mask;
+    out["decision_id"] = e.decisionId;
+    return out;
+}
+
 struct VecEnv {
     int n, asc, threads;
     std::int64_t maxSteps;
-    bool finalAct, record;
-    double startShare;   // Env::randomStartCards: share of runs with extra cards, and at most how many
-    int startMax;
-    double thinShare;    // Env::randomStartThin: a further share of runs that start thin
-    std::vector<CharacterClass> chars;   // per slot, kept across that slot's resets
+    bool finalAct, record, ready = false;
+    std::vector<CharacterClass> chars;
     std::vector<Env> envs;
-    std::vector<std::uint64_t> nextSeed;
-    std::vector<std::vector<Env>> finished;   // per slot, ended runs not yet popped
+    std::vector<std::vector<Env>> finished;
     py::array_t<float> obs, finalObs;
-    py::array_t<std::uint8_t> mask, terminated, truncated, won;
+    py::array_t<std::uint8_t> mask, finalMask, terminated, truncated, won, character;
     py::array_t<std::int32_t> floor;
-    py::array_t<std::uint64_t> seed;
-    py::array_t<std::uint8_t> character;
+    py::array_t<std::uint64_t> seed, generations;
 
-    // characters: None (all Ironclad), one character for every slot, or a list of n (any mix).
-    VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters,
-           double startShare, int startMax, double thinShare)
+    VecEnv(int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &characters)
         : n(n), asc(asc), threads(threads), maxSteps(maxSteps), finalAct(finalAct), record(record),
-          startShare(startShare), startMax(startMax), thinShare(thinShare),
-          chars(n, CharacterClass::IRONCLAD), envs(n), nextSeed(n), finished(n), obs({n, OBS_SIZE}),
-          finalObs({n, OBS_SIZE}), mask({n, N_ACTIONS}), terminated(shape1(n)), truncated(shape1(n)), won(shape1(n)),
-          floor(shape1(n)), seed(shape1(n)), character(shape1(n)) {
+          chars(n, CharacterClass::IRONCLAD), envs(n), finished(n),
+          obs({n, policySchema().at("size").get<int>()}), finalObs({n, policySchema().at("size").get<int>()}),
+          mask({n, N_ACTIONS}), finalMask({n, N_ACTIONS}), terminated(shape1(n)), truncated(shape1(n)),
+          won(shape1(n)), character(shape1(n)), floor(shape1(n)), seed(shape1(n)), generations(shape1(n)) {
         if (py::isinstance<py::list>(characters) || py::isinstance<py::tuple>(characters)) {
             const auto seq = characters.cast<py::sequence>();
             if (static_cast<int>(seq.size()) != n) throw std::invalid_argument("need one character per env");
@@ -179,61 +200,89 @@ struct VecEnv {
         } else if (!characters.is_none()) {
             std::fill(chars.begin(), chars.end(), toCharacter(characters));
         }
-        for (int i = 0; i < n; ++i) character.mutable_data()[i] = static_cast<std::uint8_t>(chars[i]);
-        for (auto &e : envs) e.record = record;
+        for (int i = 0; i < n; ++i) {
+            character.mutable_data()[i] = static_cast<std::uint8_t>(chars[i]);
+            envs[i].record = record;
+        }
     }
 
-    void refresh(int i) {
-        envs[i].observe(obs.mutable_data(i, 0));
-        envs[i].mask(mask.mutable_data(i, 0));
-        floor.mutable_data()[i] = envs[i].gc.floorNum;
-        seed.mutable_data()[i] = envs[i].episode.seed;
+    void encode(int i, bool final) {
+        const auto &e = envs[i];
+        PolicyFrame f;
+        e.observePolicy(f);
+        std::copy(f.values.begin(), f.values.end(), (final ? finalObs : obs).mutable_data(i, 0));
+        std::copy(f.mask.begin(), f.mask.end(), (final ? finalMask : mask).mutable_data(i, 0));
+        if (!final) {
+            generations.mutable_data()[i] = e.decisionId;
+            floor.mutable_data()[i] = e.gc.floorNum;
+            seed.mutable_data()[i] = e.episode.seed;
+        }
+    }
+
+    void clearFinal(int i) {
+        terminated.mutable_data()[i] = truncated.mutable_data()[i] = won.mutable_data()[i] = 0;
+        std::fill_n(finalMask.mutable_data(i, 0), N_ACTIONS, 0);
+        std::fill_n(finalObs.mutable_data(i, 0), finalObs.shape(1), 0.f);
     }
 
     void reset(const std::vector<std::uint64_t> &seeds) {
         if (static_cast<int>(seeds.size()) != n) throw std::invalid_argument("need one seed per env");
+        ready = false;
         for (int i = 0; i < n; ++i) {
-            envs[i].reset(seeds[i], asc, finalAct, chars[i], Env::randomStartCards(seeds[i], chars[i], startShare, startMax),
-                          Env::randomStartThin(seeds[i], startShare, thinShare));
-            envs[i].episode.seed = seeds[i];
-            nextSeed[i] = seeds[i] + n;
+            envs[i].reset(seeds[i], asc, finalAct, chars[i]);
             finished[i].clear();
-            terminated.mutable_data()[i] = truncated.mutable_data()[i] = won.mutable_data()[i] = 0;
-            refresh(i);
+            clearFinal(i);
+            encode(i, false);
         }
+        ready = true;
     }
 
-    // Returns the number of actions that were not valid (those slots are left unchanged).
-    int step(py::array_t<std::int32_t, py::array::c_style | py::array::forcecast> actions) {
-        if (actions.size() != n) throw std::invalid_argument("need one action per env");
-        const auto *a = actions.data();
-        auto *term = terminated.mutable_data(), *trunc = truncated.mutable_data(), *w = won.mutable_data();
-        int invalid = 0;
+    py::array_t<bool> step(const py::array &ids, const py::array &actions) {
+        if (!ready) throw std::logic_error("reset batch before step");
+        auto valid = [&](const py::array &a, auto value) {
+            using T = decltype(value);
+            return a.ndim() == 1 && a.shape(0) == n && py::array_t<T, py::array::c_style>::check_(a)
+                && reinterpret_cast<std::uintptr_t>(a.data()) % alignof(T) == 0;
+        };
+        if (!valid(ids, std::uint64_t{}) || !valid(actions, std::int32_t{}))
+            throw std::invalid_argument("expected aligned contiguous uint64[n] generations and int32[n] actions");
+        const auto *generationsIn = static_cast<const std::uint64_t *>(ids.data());
+        const auto *rows = static_cast<const std::int32_t *>(actions.data());
+        py::array_t<bool> rejected(shape1(n));
+        auto *reject = rejected.mutable_data();
+        std::vector<std::exception_ptr> errors(n);
         {
             py::gil_scoped_release nogil;
-#pragma omp parallel for num_threads(threads) schedule(static) reduction(+:invalid)
-            for (int i = 0; i < n; ++i) {
+#pragma omp parallel for num_threads(threads) schedule(static)
+            for (int i = 0; i < n; ++i) try {
                 auto &e = envs[i];
-                term[i] = trunc[i] = w[i] = 0;
-                if (!e.step(a[i])) { ++invalid; continue; }
+                clearFinal(i);
+                reject[i] = !e.stepPolicy(generationsIn[i], rows[i]);
+                if (reject[i]) continue;
                 const bool over = e.done();
                 const bool cut = !over && maxSteps > 0 && e.steps >= maxSteps;
                 if (over || cut) {
-                    term[i] = over; trunc[i] = cut; w[i] = e.won();
-                    e.observe(finalObs.mutable_data(i, 0));
+                    terminated.mutable_data()[i] = over;
+                    truncated.mutable_data()[i] = cut;
+                    won.mutable_data()[i] = e.won();
+                    encode(i, true);
                     e.episode.truncated = cut;
-                    if (record) finished[i].push_back(e);   // nothing to report without the log
-                    e.reset(nextSeed[i], asc, finalAct, chars[i], Env::randomStartCards(nextSeed[i], chars[i], startShare, startMax),
-                            Env::randomStartThin(nextSeed[i], startShare, thinShare));
-                    nextSeed[i] += n;
+                    if (record) finished[i].push_back(e);
+                    e.reset(e.episode.seed + n, asc, finalAct, chars[i]);
                 }
-                refresh(i);
+                encode(i, false);
+            } catch (...) { errors[i] = std::current_exception(); }
+        }
+        for (int i = 0; i < n; ++i) if (errors[i]) {
+            ready = false;
+            try { std::rethrow_exception(errors[i]); }
+            catch (const std::exception &ex) {
+                throw std::runtime_error("slot " + std::to_string(i) + ": " + ex.what() + "; reset batch");
             }
         }
-        return invalid;
+        return rejected;
     }
 
-    // Finished runs since the last call, as dicts, each with "slot" (none when record is off).
     py::list popEpisodes() {
         py::list out;
         for (int i = 0; i < n; ++i) {
@@ -259,43 +308,73 @@ py::list names(const T (&arr)[N]) {
 
 PYBIND11_MODULE(sts_env, m) {
     m.doc() = "sts-sim RL environment (Ironclad, Silent, Defect, Watcher; A0 to A20); see docs/env.md";
-    m.attr("OBS_SIZE") = OBS_SIZE;
+    py::class_<Env>(m, "Env")
+        .def(py::init<>())
+        .def("reset", [](Env &e, std::uint64_t seed, int asc, bool finalAct, const py::object &character) {
+            if (asc < 0 || asc > 20) throw std::invalid_argument("ascension must be in 0..20");
+            e.reset(seed, asc, finalAct, toCharacter(character));
+        }, py::arg("seed"), py::arg("ascension"), py::arg("final_act") = true, py::arg("character") = "IRONCLAD")
+        .def("observe", &frame)
+        .def("step", [](Env &e, std::uint64_t id, int a) { return id && e.stepPolicy(id, a); },
+             py::arg("decision_id"), py::arg("action_id"))
+        .def("clone", [](const Env &e) { return Env(e); })
+        .def("episode", &episodeDict, "the run so far: episode log + current state")
+        .def_readwrite("record", &Env::record)
+        .def_property_readonly("done", &Env::done)
+        .def_property_readonly("won", &Env::won)
+        .def_property_readonly("lost", [](const Env &e) { return e.gc.outcome == GameOutcome::PLAYER_LOSS; })
+        .def_property_readonly("floor", [](const Env &e) { return e.gc.floorNum; })
+        .def_property_readonly("seed", [](const Env &e) { return e.episode.seed; })
+        .def_property_readonly("character", [](const Env &e) { return characterClassEnumNames[static_cast<int>(e.gc.cc)]; })
+        .def_property_readonly("steps", [](const Env &e) { return e.steps; });
+
+    py::class_<VecEnv>(m, "VecEnv")
+        .def(py::init([](int n, int asc, int threads, std::int64_t maxSteps, bool finalAct, bool record, const py::object &chars) {
+            if (n < 1 || asc < 0 || asc > 20 || threads < 1 || maxSteps < 0) throw std::invalid_argument("invalid batch settings");
+            return std::make_unique<VecEnv>(n, asc, threads, maxSteps, finalAct, record, chars);
+        }), py::arg("n"), py::arg("ascension"), py::arg("threads") = 1, py::arg("max_steps") = 0,
+            py::arg("final_act") = true, py::arg("record") = true, py::arg("characters") = py::none())
+        .def("reset", &VecEnv::reset)
+        .def("step", &VecEnv::step, py::arg("decision_ids").noconvert(), py::arg("action_ids").noconvert())
+        .def("pop_episodes", &VecEnv::popEpisodes)
+        .def_property_readonly("tables", [](const VecEnv &v) { return tableViews(v.obs); })
+        .def_property_readonly("final_tables", [](const VecEnv &v) { return tableViews(v.finalObs); })
+        .def_property_readonly("decision_ids", [](const VecEnv &v) { return v.generations.attr("copy")(); })
+        .def_readonly("obs", &VecEnv::obs)
+        .def_readonly("final_obs", &VecEnv::finalObs)
+        .def_readonly("mask", &VecEnv::mask)
+        .def_readonly("final_mask", &VecEnv::finalMask)
+        .def_readonly("terminated", &VecEnv::terminated)
+        .def_readonly("truncated", &VecEnv::truncated)
+        .def_readonly("won", &VecEnv::won)
+        .def_readonly("floor", &VecEnv::floor)
+        .def_readonly("seed", &VecEnv::seed)
+        .def_readonly("character", &VecEnv::character)
+        .def_readonly("n", &VecEnv::n)
+        .def("env", [](const VecEnv &v, int i) { return Env(v.envs.at(i)); }, "a copy of slot i")
+        .def("episode", [](const VecEnv &v, int i) { return episodeDict(v.envs.at(i)); }, "slot i's run so far");
+
+    m.def("policy_schema", [] { return py::module_::import("json").attr("loads")(policySchema().dump()); });
+    m.attr("OBS_SIZE") = policySchema().at("size").get<int>();
     m.attr("OBS_VERSION") = OBS_VERSION;
     m.attr("N_ACTIONS") = N_ACTIONS;
-    m.attr("N_CHOICES") = N_CHOICES;
-    m.attr("ACT_PLAY") = ACT_PLAY;
-    m.attr("ACT_POTION") = ACT_POTION;
-    m.attr("ACT_DISCARD") = ACT_DISCARD;
-    m.attr("ACT_END_TURN") = ACT_END_TURN;
-    m.attr("ACT_CHOOSE") = ACT_CHOOSE;
-    m.attr("ACT_CONFIRM") = ACT_CONFIRM;
+    m.attr("N_CHOICES") = layout(CHOICES).rows;
+    py::dict offsets;
+    for (int id = RUN; id <= ACTIONS; ++id) {
+        const auto &t = layout(Table(id));
+        offsets[t.name] = py::make_tuple(t.offset, t.rows, t.width());
+    }
+    m.attr("OBS_LAYOUT") = offsets;
+    const auto enums = m.attr("policy_schema")()["enums"].cast<py::dict>();
+    m.attr("SCREEN_NAMES") = py::tuple(enums["page"]);
+    m.attr("CHOICE_KINDS") = py::tuple(enums["choice"]);
+    m.attr("EVENT_NAMES") = enums["event"];
+    m.attr("PLAYER_STATUS_NAMES") = enums["player_power"];
+    m.attr("MONSTER_STATUS_NAMES") = enums["monster_power"];
+    m.attr("CHARACTERS") = py::tuple(enums["character"]);
+    m.attr("STANCE_NAMES") = py::tuple(enums["stance"]);
+    m.attr("ORB_NAMES") = py::tuple(enums["orb"]);
 
-    py::dict layout;   // observation blocks: name -> (offset, rows, row width)
-    layout["global"] = py::make_tuple(OBS_GLOBAL, 1, N_GLOBAL);
-    layout["relics"] = py::make_tuple(OBS_RELICS, MAX_RELICS, RELIC_W);
-    layout["map"] = py::make_tuple(OBS_MAP, 15 * 7, MAP_W);
-    layout["choices"] = py::make_tuple(OBS_CHOICES, N_CHOICES, CHOICE_W);
-    layout["deck"] = py::make_tuple(OBS_DECK, MAX_DECK, CARD_W);
-    layout["player"] = py::make_tuple(OBS_PLAYER, 1, N_PLAYER_BASE + N_PLAYER_STATUS);
-    layout["monsters"] = py::make_tuple(OBS_MONSTERS, 5, MONSTER_W);
-    layout["hand"] = py::make_tuple(OBS_HAND, 10, HAND_W);
-    layout["draw"] = py::make_tuple(OBS_DRAW, MAX_PILE, CARD_W);
-    layout["discard"] = py::make_tuple(OBS_DISCARD, MAX_PILE, CARD_W);
-    layout["exhaust"] = py::make_tuple(OBS_EXHAUST, MAX_PILE, CARD_W);
-    layout["class"] = py::make_tuple(OBS_CLASS, 1, N_CLASS);   // v2: character, stance, orbs, retains
-    m.attr("OBS_LAYOUT") = layout;
-    m.attr("MONSTER_BASE") = MONSTER_BASE;
-    m.attr("N_PLAYER_BASE") = N_PLAYER_BASE;
-    m.attr("CLASS_ORBS") = CLASS_ORBS;
-    m.attr("CLASS_RETAIN") = CLASS_RETAIN;
-    m.attr("CLASS_DEFECT") = CLASS_DEFECT;
-    m.attr("MAX_ORBS") = MAX_ORBS;
-    m.attr("ORB_W") = ORB_W;
-    m.attr("CHARACTERS") = py::make_tuple("IRONCLAD", "SILENT", "DEFECT", "WATCHER");   // CharacterClass order
-    m.attr("STANCE_NAMES") = py::make_tuple("NEUTRAL", "CALM", "WRATH", "DIVINITY");    // Stance enum order
-    m.attr("ORB_NAMES") = py::make_tuple("EMPTY", "DARK", "FROST", "PLASMA", "LIGHTNING");  // Orb enum (FUSION = Plasma)
-
-    // Name tables, indexed by the raw enum value (the observation stores value + 1).
     m.attr("CARD_NAMES") = names(cardNames);
     m.attr("CARD_IDS") = names(cardStringIds);   // the game's card ids
     {
@@ -364,58 +443,6 @@ PYBIND11_MODULE(sts_env, m) {
     m.attr("POTION_NAMES") = names(potionNames);
     m.attr("MONSTER_NAMES") = names(monsterIdStrings);
     m.attr("ENCOUNTER_NAMES") = names(monsterEncounterStrings);
-    m.attr("EVENT_NAMES") = names(eventGameNames);
     m.attr("ROOM_NAMES") = names(roomStrings);
     m.attr("INTENT_NAMES") = names(intentStrings);
-    m.attr("PLAYER_STATUS_NAMES") = names(playerStatusEnumStrings);
-    m.attr("MONSTER_STATUS_NAMES") = names(monsterStatusEnumStrings);
-    m.attr("SCREEN_NAMES") = py::make_tuple("INVALID", "EVENT", "REWARDS", "BOSS_RELIC", "CARD_SELECT", "MAP",
-                                            "TREASURE", "REST", "SHOP", "BATTLE");
-    m.attr("CHOICE_KINDS") = py::make_tuple("NONE", "CARD", "RELIC", "POTION", "GOLD", "KEY", "SKIP", "MAP_NODE",
-                                            "EVENT_OPTION", "NEOW_OPTION", "REST_OPTION", "CARD_REMOVE", "OPEN_CHEST",
-                                            "MATCH_CARD", "SINGING_BOWL");
-
-    py::class_<Env>(m, "Env")
-        .def(py::init<>())
-        .def("reset", [](Env &e, std::uint64_t seed, int asc, bool finalAct, const py::object &character,
-                         const std::vector<int> &startCards, bool startThin) {
-                 std::vector<CardId> start;
-                 for (const int id : startCards) start.push_back(static_cast<CardId>(id));
-                 e.reset(seed, asc, finalAct, toCharacter(character), start, startThin);
-             }, py::arg("seed"), py::arg("ascension"), py::arg("final_act") = true, py::arg("character") = 0,
-             py::arg("start_cards") = std::vector<int>{}, py::arg("start_thin") = false)
-        .def("step", &Env::step)
-        .def("is_valid", &Env::isValid)
-        .def("observe", [](const Env &e) { py::array_t<float> o(std::vector<py::ssize_t>{OBS_SIZE}); e.observe(o.mutable_data()); return o; })
-        .def("mask", [](const Env &e) { py::array_t<std::uint8_t> o(std::vector<py::ssize_t>{N_ACTIONS}); e.mask(o.mutable_data()); return o; })
-        .def("clone", [](const Env &e) { return Env(e); })
-        .def("episode", &episodeDict, "the run so far: episode log + current state")
-        .def_readwrite("record", &Env::record)
-        .def_property_readonly("done", &Env::done)
-        .def_property_readonly("won", &Env::won)
-        .def_property_readonly("lost", [](const Env &e) { return e.gc.outcome == GameOutcome::PLAYER_LOSS; })
-        .def_property_readonly("floor", [](const Env &e) { return e.gc.floorNum; })
-        .def_property_readonly("seed", [](const Env &e) { return e.episode.seed; })
-        .def_property_readonly("character", [](const Env &e) { return characterClassEnumNames[static_cast<int>(e.gc.cc)]; })
-        .def_property_readonly("steps", [](const Env &e) { return e.steps; });
-
-    py::class_<VecEnv>(m, "VecEnv")
-        .def(py::init<int, int, int, std::int64_t, bool, bool, const py::object &, double, int, double>(), py::arg("n"), py::arg("ascension"),
-             py::arg("threads") = 1, py::arg("max_steps") = 0, py::arg("final_act") = true, py::arg("record") = true,
-             py::arg("characters") = py::none(), py::arg("start_share") = 0.0, py::arg("start_max") = 0, py::arg("thin_share") = 0.0)
-        .def("reset", &VecEnv::reset)
-        .def("step", &VecEnv::step)
-        .def("pop_episodes", &VecEnv::popEpisodes)
-        .def_readonly("obs", &VecEnv::obs)
-        .def_readonly("final_obs", &VecEnv::finalObs)
-        .def_readonly("mask", &VecEnv::mask)
-        .def_readonly("terminated", &VecEnv::terminated)
-        .def_readonly("truncated", &VecEnv::truncated)
-        .def_readonly("won", &VecEnv::won)
-        .def_readonly("floor", &VecEnv::floor)
-        .def_readonly("seed", &VecEnv::seed)
-        .def_readonly("character", &VecEnv::character)
-        .def_readonly("n", &VecEnv::n)
-        .def("env", [](const VecEnv &v, int i) { return Env(v.envs.at(i)); }, "a copy of slot i")
-        .def("episode", [](const VecEnv &v, int i) { return episodeDict(v.envs.at(i)); }, "slot i's run so far");
 }

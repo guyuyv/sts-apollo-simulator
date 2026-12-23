@@ -3,6 +3,8 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 #include "combat/BattleContext.h"
@@ -19,13 +21,42 @@ namespace sts::env {
     constexpr int ACT_END_TURN = 80;
     constexpr int ACT_CHOOSE = 81;           // choice i of the current screen / card select: ACT_CHOOSE + i
     constexpr int N_CHOICES = 64;
-    constexpr int ACT_CONFIRM = ACT_CHOOSE + N_CHOICES;   // confirm a multi card select (combat hand select of many)
+    constexpr int ACT_CONFIRM = ACT_CHOOSE + N_CHOICES;   // confirm a selection or proceed between A20 bosses
+    constexpr int ACT_EXIT_GRID = ACT_END_TURN;           // non-combat: exit a cancellable grid before picking
+    constexpr int ACT_CANCEL_PREVIEW = ACT_CHOOSE;        // return from a card preview to its candidate list
     constexpr int N_ACTIONS = ACT_CONFIRM + 1;
 
     // Choice kinds (observation, choice block).
     enum class ChoiceKind : std::uint8_t {
         NONE = 0, CARD, RELIC, POTION, GOLD, KEY, SKIP, MAP_NODE, EVENT_OPTION, NEOW_OPTION, REST_OPTION, CARD_REMOVE,
-        OPEN_CHEST, MATCH_CARD, SINGING_BOWL,
+        OPEN_CHEST, MATCH_CARD, SINGING_BOWL, CANCEL, CARD_REWARD, OPEN_SHOP,
+    };
+
+    struct EventChoice {
+        std::string_view option;
+        bool enabled;
+        int action;
+        std::optional<int> lose_hp, upgrade_random_count;
+    };
+
+    struct GeneticPreview {
+        int hand_index, base_block, card_block;
+    };
+
+    struct ClawPreview {
+        int hand_index;
+        int base_damage = 0;
+        int card_damage = 0;
+        std::array<int, 5> damage_by_target{};
+        std::array<bool, 5> target_present{};
+    };
+
+    struct RitualDaggerPreview {
+        int hand_index, base_damage, card_damage;
+    };
+
+    struct GlassKnifePreview {
+        int hand_index, base_damage, card_damage;
     };
 
     // Observation layout (offsets in floats).
@@ -37,19 +68,18 @@ namespace sts::env {
     constexpr int OBS_PLAYER = OBS_DECK + MAX_DECK * CARD_W, N_PLAYER_BASE = 8;
     constexpr int N_PLAYER_STATUS = static_cast<int>(PlayerStatus::THE_BOMB) + 1;
     constexpr int OBS_MONSTERS = OBS_PLAYER + N_PLAYER_BASE + N_PLAYER_STATUS;
-    constexpr int N_MONSTER_STATUS = static_cast<int>(MonsterStatus::STASIS) + 1;
+    constexpr int N_MONSTER_STATUS = static_cast<int>(MonsterStatus::INVALID);
     constexpr int MONSTER_BASE = 10, MONSTER_W = MONSTER_BASE + N_MONSTER_STATUS;
     constexpr int OBS_HAND = OBS_MONSTERS + 5 * MONSTER_W, HAND_W = 6;
     constexpr int MAX_PILE = CardManager::MAX_GROUP_SIZE;
     constexpr int OBS_DRAW = OBS_HAND + 10 * HAND_W;          // sorted by (id, upgraded): the game's draw pile view
     constexpr int OBS_DISCARD = OBS_DRAW + MAX_PILE * CARD_W;  // pile order
     constexpr int OBS_EXHAUST = OBS_DISCARD + MAX_PILE * CARD_W;
-    constexpr int OBS_CLASS = OBS_EXHAUST + MAX_PILE * CARD_W, N_CLASS = 64, MAX_ORBS = 10, ORB_W = 3;
+    constexpr int OBS_CLASS = OBS_EXHAUST + MAX_PILE * CARD_W, N_CLASS = 66, MAX_ORBS = 10, ORB_W = 3;
     constexpr int CLASS_ORBS = 3, CLASS_RETAIN = CLASS_ORBS + MAX_ORBS * ORB_W, CLASS_SILENT = CLASS_RETAIN + 10;
     constexpr int CLASS_DEFECT = CLASS_SILENT + 13;   // 56..61: Defect powers without a PlayerStatus entry
-    constexpr int CLASS_WATCHER = CLASS_DEFECT + 6;   // 62..63: Mental Fortress, Rushdown amounts
-    constexpr int OBS_SIZE = OBS_CLASS + N_CLASS;
-    constexpr int OBS_VERSION = 3;
+    constexpr int CLASS_WATCHER = CLASS_DEFECT + 6;   // 62..65: Mental Fortress, Rushdown, Nirvana, Study
+    constexpr int LEGACY_OBS_SIZE = OBS_CLASS + N_CLASS;
 
     // ---- Episode log (observability): what happened in the run, kept as the env steps. Not part of the observation.
 
@@ -110,7 +140,14 @@ namespace sts::env {
 
     int shownRelicCounter(const RelicInstance &r, bool inBattle, const BattleContext &bc, const GameContext &gc);
 
+    struct PolicyFrame;
     struct Env {
+        std::uint64_t decisionId = 0;
+        int rewardIndex = -1;
+        bool shopOpen = false, bossOpen = false, directReward = false;
+        int roomPrompts = 0;
+        void observePolicy(PolicyFrame &out) const;
+        bool stepPolicy(std::uint64_t generation, int action);
         GameContext gc;
         BattleContext bc;
         bool inBattle = false;
@@ -143,11 +180,16 @@ namespace sts::env {
         void mask(std::uint8_t *out) const;               // N_ACTIONS bytes, 1 = valid
         [[nodiscard]] bool isValid(int action) const;
         bool step(int action);                            // false (state unchanged) if the action is not valid
-        void observe(float *out) const;                   // OBS_SIZE floats
+        void observe(float *out) const;                   // LEGACY_OBS_SIZE floats; internal and replay only
 
         // The sim action a choice index stands for on the current out-of-combat screen (bits = -1: none).
         [[nodiscard]] search::GameAction choiceAction(int i) const;
         [[nodiscard]] int choiceCount() const;
+        [[nodiscard]] std::array<EventChoice, 2> shiningLightChoices() const;
+        [[nodiscard]] std::vector<ClawPreview> clawPreviews() const;
+        [[nodiscard]] std::vector<GeneticPreview> geneticPreviews() const;
+        [[nodiscard]] std::vector<RitualDaggerPreview> ritualDaggerPreviews() const;
+        [[nodiscard]] std::vector<GlassKnifePreview> glassKnifePreviews() const;
 
     private:
         // deck / relic state at the last out-of-combat point, for the episode log's diffs

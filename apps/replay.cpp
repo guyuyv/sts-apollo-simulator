@@ -9,8 +9,9 @@
 #include "combat/BattleContext.h"
 #include "constants/CardPools.h"
 #include "constants/MonsterIds.h"
+#include "constants/MonsterIntents.h"
 #include "constants/MonsterMoves.h"
-#include "env/Env.h"
+#include "env/PolicyFrame.h"
 #include "game/GameContext.h"
 #include "sim/search/Action.h"
 #include "sim/search/GameAction.h"
@@ -25,10 +26,13 @@ BattleContext bc;
 bool inBattle = false;
 
 // push / pop: a stack of saved (game, battle) states, so a caller can try a command and undo it.
+env::Env policy;
+std::uint64_t generation=0;
 struct Saved {
     GameContext gc;
     BattleContext bc;
     bool inBattle;
+    env::Env policy;
 };
 std::vector<Saved> saved;
 
@@ -73,6 +77,8 @@ json gameState() {
     s["map_x"] = gc->curMapNodeX;
     s["map_y"] = gc->curMapNodeY;
     s["keys"] = {gc->redKey, gc->greenKey, gc->blueKey};
+    s["burning_elite"] = gc->map && gc->map->burningEliteX >= 0
+                             ? json{gc->map->burningEliteX, gc->map->burningEliteY} : json(nullptr);
     json deck = json::array();
     if (inBattle && !bc.watcher.lessonUpgrades.empty()) {
         Deck d = gc->deck;
@@ -94,7 +100,7 @@ json gameState() {
     s["potions"] = potions(gc->potions.data(), gc->potionCapacity);
     s["rng"] = {{"aiRng", rng(gc->aiRng)}, {"cardRandomRng", rng(gc->cardRandomRng)}, {"cardRng", rng(gc->cardRng)},
                 {"eventRng", rng(gc->eventRng)}, {"mathUtilRng", rng(gc->mathUtilRng)},
-                {"merchantRng", rng(gc->merchantRng)}, {"miscRng", rng(gc->miscRng)},
+                {"merchantRng", rng(gc->merchantRng)}, {"mapRng", rng(gc->map->rng)}, {"miscRng", rng(gc->miscRng)},
                 {"monsterHpRng", rng(gc->monsterHpRng)}, {"monsterRng", rng(gc->monsterRng)},
                 {"NeowEvent.rng", rng(gc->neowRng)}, {"potionRng", rng(gc->potionRng)}, {"relicRng", rng(gc->relicRng)},
                 {"shuffleRng", rng(gc->shuffleRng)}, {"treasureRng", rng(gc->treasureRng)}};
@@ -144,7 +150,9 @@ json gameState() {
         case ScreenState::CARD_SELECT: {
             json c = json::array();
             for (const auto &x : in.toSelectCards) c.push_back({{"card", card(x.card)}, {"deck_idx", x.deckIdx}});
-            info = {{"type", static_cast<int>(in.selectScreenType)}, {"count", in.toSelectCount}, {"cards", c}};
+            info = {{"type", static_cast<int>(in.selectScreenType)}, {"count", in.toSelectCount}, {"cards", c},
+                    {"confirmable", gc->hasCardPreview()}, {"grid_return", static_cast<int>(in.gridReturn)},
+                    {"preview_idx", in.previewCardIdx}};
             break;
         }
         case ScreenState::MAP_SCREEN: {
@@ -156,6 +164,18 @@ json gameState() {
                     if (gc->isNormalMapEdge(x) || gc->wingBootsCanFlyTo(x)) next.push_back(x);
             }
             info["next_x"] = next;
+            json nodes = json::array();
+            for (const auto &row : gc->map->nodes) {
+                for (const auto &node : row) {
+                    if (!node.edgeCount && !node.parentCount) continue;
+                    json edges = json::array();
+                    if (node.y < 14) {
+                        for (int i = 0; i < node.edgeCount; ++i) edges.push_back(node.edges[i]);
+                    }
+                    nodes.push_back({node.x, node.y, std::string(1, node.getRoomSymbol()), edges});
+                }
+            }
+            info["map_nodes"] = nodes;
             break;
         }
         case ScreenState::TREASURE_ROOM:
@@ -197,8 +217,22 @@ json battleState() {
         // amountless powers (getStatusRuntime would throw std::map::at).
         const bool flagOnly = st != PlayerStatus::ARTIFACT && st != PlayerStatus::DEXTERITY &&
                               st != PlayerStatus::FOCUS && st != PlayerStatus::STRENGTH && !p.statusMap.count(st);
-        powers.push_back({playerStatusEnumStrings[i], flagOnly ? -1 : p.getStatusRuntime(st)});
+        int shown = flagOnly ? -1 : p.getStatusRuntime(st);
+        if (st == PlayerStatus::WRAITH_FORM) shown = -shown; // internal amount is Dexterity lost, CM exposes the signed change
+        if (st == PlayerStatus::ELECTRO || st == PlayerStatus::MASTER_REALITY) shown = -1;
+        if (flagOnly && (st == PlayerStatus::HEX || st == PlayerStatus::PEN_NIB || st == PlayerStatus::DRAW_REDUCTION)) shown = 1;
+        powers.push_back({playerStatusEnumStrings[i], shown});
     }
+    auto power = [&](const char *name, int count) { if (count) powers.push_back({name, count}); };
+    power("RETAIN_CARDS", p.retainCardsAmount);
+    power("STORM", p.stormAmount);
+    power("HEATSINKS", p.heatsinkAmount);
+    power("MACHINE_LEARNING", p.machineLearningAmount);
+    power("SELF_REPAIR", p.selfRepairAmount);
+    power("MENTAL_FORTRESS", bc.watcher.mentalFortress);
+    power("RUSHDOWN", bc.watcher.rushdown);
+    power("NIRVANA", bc.watcher.nirvana);
+    power("STUDY", bc.watcher.study);
     b["player"] = {{"hp", p.curHp}, {"max_hp", p.maxHp}, {"block", p.block}, {"energy", p.energy}, {"gold", p.gold},
                    {"powers", powers}};
     json orbs = json::array();   // slot order: [game orb ID ("Empty" for an empty slot), evoke amount, passive amount]
@@ -206,22 +240,29 @@ json battleState() {
     for (int o = 0; o < p.orbSlots; ++o) {
         orbs.push_back({orbIds[static_cast<int>(p.orbs[o])], p.orbEvoke(o), p.orbPassive(o)});
     }
+    b["cards_discarded_this_turn"] = p.cardsDiscardedThisTurn;
+    b["times_damaged"] = p.timesDamagedThisCombat;
     b["orbs"] = orbs;
     json ms = json::array();
     for (int i = 0; i < bc.monsters.monsterCount; ++i) {
         const auto &m = bc.monsters.arr[i];
         json mp = json::array();
-        for (int k = static_cast<int>(MonsterStatus::ARTIFACT); k <= static_cast<int>(MonsterStatus::STASIS); ++k) {
-            auto st = static_cast<MonsterStatus>(k);
-            if (st == MonsterStatus::STRENGTH) {   // kept in Monster::strength, not in the status bits
-                if (m.strength != 0) mp.push_back({monsterStatusEnumStrings[k], m.strength});
-            } else if (m.hasStatusInternal(st)) {
-                mp.push_back({monsterStatusEnumStrings[k], m.getStatusInternal(st)});
-            }
+        for (int k = static_cast<int>(MonsterStatus::ARTIFACT); k < static_cast<int>(MonsterStatus::INVALID); ++k) {
+            if (auto shown = m.shownPower(static_cast<MonsterStatus>(k), bc)) mp.push_back({monsterStatusEnumStrings[k], *shown});
         }
         ms.push_back({{"id", monsterIdStrings[static_cast<int>(m.id)]}, {"hp", m.curHp}, {"max_hp", m.maxHp},
                       {"block", m.block}, {"gone", m.isDeadOrEscaped()}, {"half_dead", m.halfDead},
                       {"move", monsterMoveStrings[static_cast<int>(m.moveHistory[0])]}, {"powers", mp}});
+        if (!m.isDeadOrEscaped() && !m.halfDead) {
+            auto &view = ms.back();
+            const auto intent = getVisibleIntent(m, bc);
+            view["intent"] = intentStrings[static_cast<int>(intent)];
+            if (intent <= Intent::ATTACK_DEFEND) {
+                const auto damage = m.getMoveBaseDamage(bc);
+                view["intent_damage"] = m.calculateDamageToPlayer(bc, damage.damage);
+                view["intent_hits"] = damage.attackCount;
+            }
+        }
     }
     b["monsters"] = ms;
     json order = json::array();   // the game's monster list: slot per entry, -1 = dead monster without a slot
@@ -246,6 +287,15 @@ json battleState() {
         std::vector<search::Action> cand;
         if (bc.inputState == InputState::CARD_SELECT) {
             cand = search::Action::enumerateCardSelectActions(bc);
+            const auto task = bc.cardSelectInfo.cardSelectTask;
+            if (task == CardSelectTask::DISCOVERY || task == CardSelectTask::CODEX ||
+                task == CardSelectTask::FOREIGN_INFLUENCE) {
+                json offer = json::array();
+                for (auto id : bc.cardSelectInfo.cards) {
+                    offer.push_back({{"id", getCardStringId(id)}, {"upgrades", 0}});
+                }
+                b["card_offer"] = std::move(offer);
+            }
         } else {
             int nt = std::max(1, static_cast<int>(bc.monsters.monsterCount));
             for (int h = 0; h < bc.cards.cardsInHand; ++h)
@@ -264,7 +314,7 @@ json battleState() {
     b["potions"] = potions(bc.potions.data(), bc.potionCapacity);
     b["outcome"] = static_cast<int>(bc.outcome);
     b["rng"] = {{"aiRng", rng(bc.aiRng)}, {"cardRandomRng", rng(bc.cardRandomRng)}, {"miscRng", rng(bc.miscRng)},
-                {"monsterHpRng", rng(bc.monsterHpRng)}, {"potionRng", rng(bc.potionRng)}, {"shuffleRng", rng(bc.shuffleRng)}};
+                {"cardRng", rng(bc.cardRng)}, {"monsterHpRng", rng(bc.monsterHpRng)}, {"potionRng", rng(bc.potionRng)}, {"shuffleRng", rng(bc.shuffleRng)}};
     return b;
 }
 
@@ -302,8 +352,8 @@ void afterBattleStep() {
 
 std::string handle(const json &req) {
     const std::string op = req.at("op");
+    if (op == "policy_schema") { extra["schema"] = env::policySchema(); return ""; }
     if (op == "reset") {
-        delete gc;
         std::int64_t seed = std::stoll(req.at("seed").get<std::string>());
         std::string ch = req.value("character", std::string("IRONCLAD"));
         if (ch.rfind("THE_", 0) == 0) ch = ch.substr(4);
@@ -311,8 +361,14 @@ std::string handle(const json &req) {
         for (int i = 0; i < static_cast<int>(CharacterClass::INVALID); ++i)
             if (ch == characterClassEnumNames[i]) cc = static_cast<CharacterClass>(i);
         if (cc == CharacterClass::INVALID) return "unknown character " + ch;
-        gc = new GameContext(cc, static_cast<std::uint64_t>(seed), req.at("asc").get<int>());
+        auto *next = new GameContext(cc, static_cast<std::uint64_t>(seed), req.at("asc").get<int>());
+        delete gc;
+        gc = next;
+        policy = env::Env{};
+        policy.record = false;
+        policy.decisionId = ++generation;
         gc->setFinalActAvailable(req.value("final_act", true));
+        gc->interactiveDecisions = req.value("interactive_boss_transition", false);
         gc->modelGameTips = req.value("game_tips", false);   // traces recorded with the run-start tip reset
         gc->speedrunPace = req.value("speedrun_pace", false);
         inBattle = false;
@@ -343,7 +399,7 @@ std::string handle(const json &req) {
     if (gc == nullptr) return "no game";
     if (op == "state" || op == "actions") return "";
     if (op == "push") {
-        saved.push_back({*gc, bc, inBattle});
+        saved.push_back({*gc, bc, inBattle, policy});
         return "";
     }
     if (op == "pop") {   // restore the last pushed state; "keep": leave it on the stack
@@ -351,12 +407,51 @@ std::string handle(const json &req) {
         *gc = saved.back().gc;
         bc = saved.back().bc;
         inBattle = saved.back().inBattle;
+        policy = saved.back().policy;
+        policy.decisionId = ++generation;
         if (!req.value("keep", false)) saved.pop_back();
         return "";
     }
     if (op == "drop") {
         if (saved.empty()) return "nothing pushed";
         saved.pop_back();
+        return "";
+    }
+    if (op == "policy_observe" || op == "policy_step") {
+        auto e=policy;
+        e.gc=*gc; e.bc=bc; e.inBattle=inBattle;
+        if (op=="policy_step") {
+            if (!req.at("decision_id").is_number_unsigned() || !req.at("action_id").is_number_unsigned() ||
+                req.at("action_id").get<std::uint64_t>()>=env::N_ACTIONS ||
+                !e.stepPolicy(req.at("decision_id"),req.at("action_id"))) return "invalid or stale policy action";
+        } else {
+            if (req.contains("multi_sel")) {
+                e.multiSel.clear();
+                for (const auto &x:req.at("multi_sel")) {
+                    if (e.multiSel.size()>=10 || !x.is_number_unsigned() || x>=env::N_CHOICES) return "invalid multi_sel";
+                    e.multiSel.push_back(x.get<int>());
+                }
+            }
+            e.matchFirst=req.value("match_first",e.matchFirst);
+            e.rewardIndex=req.value("reward_index",e.rewardIndex);
+            e.shopOpen=req.value("shop_open",e.shopOpen);
+        }
+        env::PolicyFrame frame;
+        e.observePolicy(frame);
+        json tables;
+        for (int id=env::RUN;id<=env::ACTIONS;++id) {
+            const auto &t=env::layout(env::Table(id));
+            auto &rows=tables[t.name];
+            for (int i=0;i<t.rows;++i) {
+                auto r=frame.row(env::Table(id),i);
+                rows.push_back(std::vector<float>(r,r+t.width()));
+            }
+        }
+        if (op=="policy_step") {
+            policy=e; generation=e.decisionId;
+            *gc=e.gc; bc=e.bc; inBattle=e.inBattle;
+        }
+        extra["frame"]={{"decision_id",e.decisionId},{"mask",frame.mask},{"tables",std::move(tables)}};
         return "";
     }
     if (op == "env") {
@@ -367,15 +462,38 @@ std::string handle(const json &req) {
         for (const auto &x : req.value("multi_sel", json::array())) e.multiSel.push_back(x.get<int>());
         e.matchFirst = req.value("match_first", -1);
         const int a = req.at("a").get<int>();
-        if (a >= 0 && !e.step(a)) return "invalid env action " + std::to_string(a);
-        *gc = e.gc;
-        bc = e.bc;
-        inBattle = e.inBattle;
+        const bool eventChoices = req.value("event_choices", false);
+        const bool clawPreviews = req.value("claw_previews", false);
+        const bool geneticPreviews = req.value("genetic_previews", false);
+        const bool ritualDaggerPreviews = req.value("ritual_dagger_previews", false);
+        const bool glassKnifePreviews = req.value("glass_knife_previews", false);
+        if (geneticPreviews && (a != -1 || !req.value("obs", false))) {
+            return "genetic_previews requires a read-only observation (a=-1, obs=true)";
+        }
+        if (eventChoices && (a != -1 || !req.value("obs", false))) {
+            return "event_choices requires a read-only observation (a=-1, obs=true)";
+        }
+        if (clawPreviews && (a != -1 || !req.value("obs", false))) {
+            return "claw_previews requires a read-only observation (a=-1, obs=true)";
+        }
+        if (ritualDaggerPreviews && (a != -1 || !req.value("obs", false))) {
+            return "ritual_dagger_previews requires a read-only observation (a=-1, obs=true)";
+        }
+        if (glassKnifePreviews && (a != -1 || !req.value("obs", false))) {
+            return "glass_knife_previews requires a read-only observation (a=-1, obs=true)";
+        }
+        if (a >= 0) {
+            e.gc.interactiveDecisions = true;
+            if (!e.step(a)) return "invalid env action " + std::to_string(a);
+            *gc = e.gc;
+            bc = e.bc;
+            inBattle = e.inBattle;
+        }
         json ms = json::array();
         for (auto x : e.multiSel) ms.push_back(x);
         extra["env"] = {{"multi_sel", ms}, {"match_first", e.matchFirst}, {"done", e.done()}, {"won", e.won()}};
         if (req.value("obs", false)) {
-            std::vector<float> o(env::OBS_SIZE);
+            std::vector<float> o(env::LEGACY_OBS_SIZE);
             e.observe(o.data());
             std::vector<int> m(env::N_ACTIONS);
             std::vector<std::uint8_t> mb(env::N_ACTIONS);
@@ -383,6 +501,47 @@ std::string handle(const json &req) {
             for (int i = 0; i < env::N_ACTIONS; ++i) m[i] = mb[i];
             extra["obs"] = o;
             extra["mask"] = m;
+            if (eventChoices) {
+                for (const auto &row : e.shiningLightChoices()) {
+                    extra["event_choices"].push_back({
+                        {"option", row.option}, {"enabled", row.enabled}, {"action", row.action},
+                        {"lose_hp", row.lose_hp ? json(*row.lose_hp) : json(nullptr)},
+                        {"upgrade_random_count", row.upgrade_random_count ? json(*row.upgrade_random_count) : json(nullptr)}
+                    });
+                }
+            }
+            if (geneticPreviews) {
+                extra["genetic_previews"] = json::array();
+                for (const auto &row : e.geneticPreviews()) {
+                    extra["genetic_previews"].push_back({{"hand_index", row.hand_index}, {"base_block", row.base_block},
+                                                         {"card_block", row.card_block}});
+                }
+            }
+            if (clawPreviews) {
+                extra["claw_previews"] = json::array();
+                for (const auto &row : e.clawPreviews()) {
+                    json damage = json::array();
+                    for (int t = 0; t < static_cast<int>(row.damage_by_target.size()); ++t) {
+                        damage.push_back(row.target_present[t] ? json(row.damage_by_target[t]) : json(nullptr));
+                    }
+                    extra["claw_previews"].push_back({{"hand_index", row.hand_index}, {"base_damage", row.base_damage},
+                                                          {"card_damage", row.card_damage}, {"damage_by_target", damage}});
+                }
+            }
+            if (ritualDaggerPreviews) {
+                extra["ritual_dagger_previews"] = json::array();
+                for (const auto &row : e.ritualDaggerPreviews()) {
+                    extra["ritual_dagger_previews"].push_back({{"hand_index", row.hand_index}, {"base_damage", row.base_damage},
+                                                               {"card_damage", row.card_damage}});
+                }
+            }
+            if (glassKnifePreviews) {
+                extra["glass_knife_previews"] = json::array();
+                for (const auto &row : e.glassKnifePreviews()) {
+                    extra["glass_knife_previews"].push_back({{"hand_index", row.hand_index}, {"base_damage", row.base_damage},
+                                                             {"card_damage", row.card_damage}});
+                }
+            }
         }
         return "";
     }
@@ -390,6 +549,17 @@ std::string handle(const json &req) {
         gc->curHp = gc->maxHp;
         if (inBattle) bc.player.curHp = bc.player.maxHp;
         return "";
+    }
+    if (op == "hand_add") {
+        if (!inBattle || bc.inputState != InputState::PLAYER_NORMAL) return "not a combat decision";
+        if (bc.cards.cardsInHand >= CardManager::MAX_HAND_SIZE) return "hand full";
+        const auto id = req.at("card").get<std::string>();
+        for (int i = 1; i <= static_cast<int>(CardId::ZAP); ++i) {
+            if (id != cardStringIds[i]) continue;
+            bc.cards.createTempCardInHand(CardInstance(static_cast<CardId>(i), req.at("upgraded").get<bool>()));
+            return "";
+        }
+        return "unknown card";
     }
     if (op == "strength") {
         if (!inBattle) return "not in battle";
@@ -408,7 +578,10 @@ std::string handle(const json &req) {
         if (inBattle) return "in battle";
         int slot = req.at("slot");
         if (slot < 0 || slot >= gc->potionCapacity || gc->potions[slot] == Potion::EMPTY_POTION_SLOT) return "no potion";
-        if (req.value("discard", false)) gc->discardPotionAtIdx(slot); else gc->drinkPotionAtIdx(slot);
+        const bool discard = req.value("discard", false);
+        search::GameAction action(0x80000000U | (discard ? 0x40000000U : 0U) | static_cast<std::uint32_t>(slot));
+        if (!action.isValidAction(*gc)) return "invalid out-of-combat potion action";
+        action.execute(*gc);
         afterGameStep();
         return "";
     }
@@ -455,7 +628,12 @@ int main() {
         json out;
         extra = json::object();
         try {
-            std::string err = handle(json::parse(line));
+            const auto request=json::parse(line);
+            std::string err = handle(request);
+            const std::string op=request.at("op");
+            if (err.empty() && (op=="game" || op=="potion" || op=="heal" || op=="strength" || op=="card" ||
+                op=="hand_add" || op=="bpotion" || op=="select" || op=="multiselect" || op=="end" ||
+                (op=="env" && request.value("a",-1)>=0))) policy.decisionId=++generation;
             if (err.empty()) {
                 out = {{"ok", true}, {"state", gc ? state() : json()}};
                 for (auto it = extra.begin(); it != extra.end(); ++it) out[it.key()] = it.value();
