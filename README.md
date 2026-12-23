@@ -10,6 +10,8 @@ A headless C++17 simulator for *Slay the Spire*, with Python bindings for single
 
 The simulator and public tests run without Steam, Java, game files or a GPU. No trained agent is included.
 
+On four fixed A20 runs (one per character, all ending in Act I), Apollo replayed the same actions **about 4,500× faster** than the [original game at a fixed 60 Hz](docs/fixed-frame.md), including animation and communication delays. This measures replay speed, not training speed.
+
 ## Build and test
 
 Tested on Ubuntu 22.04, GCC 11, CPython 3.10 and NumPy 1.x. Use the system Python below; the pinned pybind11 is older than Python 3.11. Clone with submodules: GitHub's source archives omit their contents.
