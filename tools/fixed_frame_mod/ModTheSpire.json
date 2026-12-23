@@ -1,0 +1,10 @@
+{
+  "modid": "sts-fixed-60hz",
+  "name": "STS Fixed 60Hz Clock",
+  "author_list": ["STS Apollo"],
+  "description": "Fixes the logical frame interval to 1/60 s for controlled original-game comparisons.",
+  "version": "1.0.0",
+  "sts_version": "12-18-2022",
+  "mts_version": "3.18.1",
+  "dependencies": []
+}
